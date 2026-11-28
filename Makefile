@@ -1,0 +1,30 @@
+CC = mpicc
+CFLAGS = -std=c2x -Wall -Wextra -pedantic -O2 -pthread -Iinclude
+
+all: bin/brokerd
+
+bin/brokerd: src/brokerd.c src/mpi_cycle.c src/outbox.c src/metadata.c
+	mkdir -p bin
+	$(CC) $(CFLAGS) -o $@ $^
+
+bin/test_outbox: tests/test_outbox.c src/outbox.c
+	mkdir -p bin
+	$(CC) $(CFLAGS) -o $@ $^
+
+bin/test_metadata: tests/test_metadata.c src/metadata.c
+	mkdir -p bin
+	$(CC) $(CFLAGS) -o $@ $^
+
+bin/test_ping: tests/test_ping.c src/mpi_cycle.c src/outbox.c
+	mkdir -p bin
+	$(CC) $(CFLAGS) -o $@ $^
+
+test: bin/test_outbox bin/test_metadata bin/test_ping
+	./bin/test_outbox
+	./bin/test_metadata
+	mpirun -np 3 ./bin/test_ping
+
+clean:
+	rm -rf bin
+
+.PHONY: all test clean

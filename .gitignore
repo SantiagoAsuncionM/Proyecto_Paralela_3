@@ -53,3 +53,8 @@ dkms.conf
 
 # debug information files
 *.dwo
+
+build/
+bin/
+data/
+test_meta.dat
