@@ -187,6 +187,46 @@ static int json_get_string(const char *json, const char *key, char *out, size_t 
 
 }
 
+//Gets an int value of a key from a JSON line, returns 0 if found
+static int json_get_int(const char* json, const char* key, int* out){
+
+
+     char pattern[80];
+    snprintf(pattern, sizeof pattern, "\"%s\"", key);
+
+    const char* p = strstr(json, pattern);
+   
+    if(p == NULL){
+        return -1;
+    }
+
+    p += strlen(pattern);
+
+    while(*p ==' ' ){
+        p++;
+    }
+ 
+    if(*p != ':'){
+        return -1;
+    }    
+
+    p++;
+    while (*p == ' ') {     
+        p++;
+    }
+    char *end = NULL;
+    long value = strtol(p, &end, 10);
+
+    if (end == p) {     // no number was found
+        return -1;
+    }
+
+    *out = (int)value;
+    return 0;
+    
+
+}
+
 //reads JSON requests line by line and answers each one
 static void *handle_connection(void *arg) {
     connection_t *conn = arg;
