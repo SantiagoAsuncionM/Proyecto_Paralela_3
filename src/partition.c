@@ -178,6 +178,9 @@ int partition_append(struct partition *p, const char *key, uint32_t key_len,
     int status;
     APPEND_LOCK(p);
     status = index_reserve(p);
+    if ((status == PART_OK) && (expected != NULL) && (*expected != p->next_offset)) {
+        status = PART_ERR_OFFSET_GAP;
+    }
     if (status == PART_OK) {
         uint64_t assigned = p->next_offset;
         memcpy(record, &assigned, sizeof(assigned)); //offset is the first field
@@ -190,19 +193,49 @@ int partition_append(struct partition *p, const char *key, uint32_t key_len,
             p->index[assigned] = p->file_size;
             p->file_size += total;
             p->next_offset = assigned + 1;
-            recompute_hwm_locked(p);
+            if (expected == NULL) {
+                recompute_hwm_locked(p);
+            }
             *offset = assigned;
         }
     }
     APPEND_UNLOCK(p);
-
     free(record);
     return status;
 }
 
-int partition_read(struct partition *p, uint64_t from_offset, int max_msgs,
-    char *buf, size_t buf_size, struct partition_message *out, int *count) {
-    if ((p == NULL) || (buf == NULL) || (out == NULL) || (count == NULL)
+int partition_append(struct partition *p, const char *key, uint32_t key_len,
+    const char *value, uint32_t value_len, int64_t timestamp_ms, uint64_t *offset) {
+    return append_record(p, key, key_len, value, value_len, timestamp_ms, NULL, offset);
+}
+
+int partition_follower_append(struct partition *p, uint64_t offset, int64_t timestamp_ms,
+    const char *key, uint32_t key_len, const char *value, uint32_t value_len) {
+    uint64_t assigned = 0;
+    return append_record(p, key, key_len, value, value_len, timestamp_ms, &offset,
+&assigned);
+}
+
+int partition_follower_set_hw(struct partition *p, uint64_t leader_hw) {
+    if (p == NULL) {
+        return PART_ERR_INVALID;
+    }
+
+    pthread_mutex_lock(&p->lock);
+    uint64_t hw = (leader_hw < p->next_offset) ? leader_hw : p->next_offset;
+    if (hw > p->high_watermark) {
+        p->high_watermark = hw;
+        pthread_cond_broadcast(&p->hwm_cond);
+    }
+
+    pthread_mutex_unlock(&p->lock);
+    return PART_OK;
+}
+
+static int read_messages(struct partition *p, uint64_t from_offset, int max_msgs, char *buf, 
+    size_t buf_size, struct partition_message *out, int *count, int up_to_hwm, uint64_t *hwm_out) {
+    
+        if ((p == NULL) || (buf == NULL) || (out == NULL) || (count == NULL)
         || (max_msgs <= 0)) {
         return PART_ERR_INVALID;
     }
@@ -213,11 +246,15 @@ int partition_read(struct partition *p, uint64_t from_offset, int max_msgs,
     size_t used = 0;
 
     pthread_mutex_lock(&p->lock);
-    if (from_offset > p->high_watermark) {
+    uint64_t limit = up_to_hwm ? p->high_watermark : p->next_offset;
+    if (hwm_out != NULL) {
+        *hwm_out = p->high_watermark;
+    }
+    if (from_offset > limit) {
         status = PART_ERR_OUT_OF_RANGE;
     }
     for (uint64_t off = from_offset;
-         (status == PART_OK) && (off < p->high_watermark) && (n < max_msgs); off++) {
+         (status == PART_OK) && (off < limit) && (n < max_msgs); off++) {
         uint64_t pos = p->index[off];
         struct record_header header;
         if (pread(p->fd, &header, sizeof(header), (off_t) pos) != HEADER_SIZE) {
@@ -254,7 +291,25 @@ int partition_read(struct partition *p, uint64_t from_offset, int max_msgs,
     return status;
 }
 
-uint64_t partition_next_offset(struct partition* p) {
+int partition_read(struct partition *p, uint64_t from_offset, int max_msgs,
+    char *buf, size_t buf_size, struct partition_message *out, int *count) {
+    return read_messages(p, from_offset, max_msgs, buf, buf_size, out, count, 1, NULL);
+}
+
+int partition_fetch(struct partition *p, int broker, uint64_t from_offset, int max_msgs,
+    char *buf, size_t buf_size, struct partition_message *out, int *count, uint64_t *leader_hw) {
+    if ((p == NULL) || (leader_hw == NULL)) {
+        return PART_ERR_INVALID;
+    }
+
+    int status = partition_update_replica(p, broker, from_offset);
+    if (status != PART_OK) {
+        return status;
+    }
+    return read_messages(p, from_offset, max_msgs, buf, buf_size, out, count, 0, leader_hw);
+}
+
+uint64_t partition_next_offset(struct partition *p) {
     pthread_mutex_lock(&p->lock);
     uint64_t next = p->next_offset;
     pthread_mutex_unlock(&p->lock);
