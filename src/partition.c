@@ -47,6 +47,20 @@ static int index_reserve(struct partition *p) {
     return PART_OK;
 }
 
+static void recompute_hwm_locked(struct partition *p) {
+    uint64_t min = p->next_offset;
+
+    for (int i = 0; i < p->replica_count; i++) {
+        if (p->in_sync[i] && (p->replica_leo[i] < min)) {
+            min = p->replica_leo[i];
+        }
+    }
+    if (min > p->high_watermark) {
+        p->high_watermark = min;
+        pthread_cond_broadcast(&p->hwm_cond);
+    }
+}
+
 static int recover(struct partition *p) {
     off_t file_end = lseek(p->fd, 0, SEEK_END);
     if (file_end < 0) {
@@ -101,14 +115,18 @@ int partition_open(struct partition* p, const char* dir, const char* topic, int 
     if (p->fd < 0) {
         return PART_ERR_IO;
     }
-    
     pthread_mutex_init(&p->lock, NULL);
+    pthread_cond_init(&p->hwm_cond, NULL);
+
     int status = recover(p);
-    if (status != PART_OK) {
+    if (status == PART_OK) {
+        p->high_watermark = p->next_offset;
+    } else {
         close(p->fd);
         p->fd = -1;
         free(p->index);
         p->index = NULL;
+        pthread_cond_destroy(&p->hwm_cond);
         pthread_mutex_destroy(&p->lock);
     }
     return status;
@@ -119,6 +137,8 @@ void partition_close(struct partition *p) {
         return;
     }
     pthread_mutex_lock(&p->lock);
+    p->closing = 1;
+    pthread_cond_broadcast(&p->hwm_cond);
     fsync(p->fd);
     close(p->fd);
     p->fd = -1;
@@ -126,6 +146,7 @@ void partition_close(struct partition *p) {
     p->index = NULL;
     p->index_capacity = 0;
     pthread_mutex_unlock(&p->lock);
+    pthread_cond_destroy(&p->hwm_cond);
     pthread_mutex_destroy(&p->lock);
 }
 
@@ -142,8 +163,10 @@ int partition_append(struct partition *p, const char *key, uint32_t key_len,
     if (record == NULL) {
         return PART_ERR_NO_MEMORY;
     }
-    struct record_header header = { 0, (timestamp_ms < 0) ? now_ms() : timestamp_ms,
-        key_len, value_len };
+    struct record_header header = { 
+        0,
+        (timestamp_ms < 0) ? now_ms() : timestamp_ms, key_len, value_len
+    };
     memcpy(record, &header, sizeof(header));
     if (key_len > 0) {
         memcpy(record + sizeof(header), key, key_len);
@@ -167,6 +190,7 @@ int partition_append(struct partition *p, const char *key, uint32_t key_len,
             p->index[assigned] = p->file_size;
             p->file_size += total;
             p->next_offset = assigned + 1;
+            recompute_hwm_locked(p);
             *offset = assigned;
         }
     }
@@ -188,13 +212,12 @@ int partition_read(struct partition *p, uint64_t from_offset, int max_msgs,
     int n = 0;
     size_t used = 0;
 
-    //The whole read runs under the lock: simple and safe against appends
     pthread_mutex_lock(&p->lock);
-    if (from_offset > p->next_offset) {
+    if (from_offset > p->high_watermark) {
         status = PART_ERR_OUT_OF_RANGE;
     }
     for (uint64_t off = from_offset;
-         (status == PART_OK) && (off < p->next_offset) && (n < max_msgs); off++) {
+         (status == PART_OK) && (off < p->high_watermark) && (n < max_msgs); off++) {
         uint64_t pos = p->index[off];
         struct record_header header;
         if (pread(p->fd, &header, sizeof(header), (off_t) pos) != HEADER_SIZE) {
@@ -231,9 +254,100 @@ int partition_read(struct partition *p, uint64_t from_offset, int max_msgs,
     return status;
 }
 
-uint64_t partition_next_offset(struct partition *p) {
+uint64_t partition_next_offset(struct partition* p) {
     pthread_mutex_lock(&p->lock);
     uint64_t next = p->next_offset;
     pthread_mutex_unlock(&p->lock);
     return next;
+}
+
+uint64_t partition_high_watermark(struct partition* p) {
+    pthread_mutex_lock(&p->lock);
+    uint64_t hwm = p->high_watermark;
+    pthread_mutex_unlock(&p->lock);
+    return hwm;
+}
+
+int partition_set_replicas(struct partition* p, const int* brokers, int count) {
+    if ((p == NULL) || (count < 0) || (count > MAX_REPLICAS)
+        || ((count > 0) && (brokers == NULL))) {
+        return PART_ERR_INVALID;
+    }
+    pthread_mutex_lock(&p->lock);
+    p->replica_count = count;
+    for (int i = 0; i < count; i++) {
+        p->replica_broker[i] = brokers[i];
+        p->replica_leo[i] = 0;
+        p->in_sync[i] = 1;
+    }
+    pthread_mutex_unlock(&p->lock);
+    return PART_OK;
+}
+
+int partition_update_replica(struct partition* p, int broker, uint64_t leo) {
+    if (p == NULL) {
+        return PART_ERR_INVALID;
+    }
+    int status = PART_ERR_INVALID;
+
+    pthread_mutex_lock(&p->lock);
+    for (int i = 0; i < p->replica_count; i++) {
+        if (p->replica_broker[i] == broker) {
+            if (leo > p->next_offset) {
+                leo = p->next_offset;
+            }
+            if (leo > p->replica_leo[i]) {
+                p->replica_leo[i] = leo;
+            }
+            p->in_sync[i] = 1;
+            recompute_hwm_locked(p);
+            status = PART_OK;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&p->lock);
+    return status;
+}
+
+int partition_wait_hwm(struct partition *p, uint64_t offset, int timeout_ms) {
+    if (p == NULL) {
+        return PART_ERR_INVALID;
+    }
+    struct timespec deadline = { 0, 0 };
+    if (timeout_ms >= 0) {
+        clock_gettime(CLOCK_REALTIME, &deadline);
+        deadline.tv_sec += timeout_ms / 1000;
+        deadline.tv_nsec += (long) (timeout_ms % 1000) * 1000000L;
+        if (deadline.tv_nsec >= 1000000000L) {
+            deadline.tv_sec++;
+            deadline.tv_nsec -= 1000000000L;
+        }
+    }
+
+    pthread_mutex_lock(&p->lock);
+    while ((p->high_watermark <= offset) && !p->closing) {
+        if (timeout_ms < 0) {
+            pthread_cond_wait(&p->hwm_cond, &p->lock);
+        } else if (pthread_cond_timedwait(&p->hwm_cond, &p->lock, &deadline) == ETIMEDOUT) {
+            break;
+        }
+    }
+    int status = PART_ERR_TIMEOUT;
+    if (p->high_watermark > offset) {
+        status = PART_OK;
+    } else if (p->closing) {
+        status = PART_ERR_CLOSED;
+    }
+    pthread_mutex_unlock(&p->lock);
+    return status;
+}
+
+void partition_begin_close(struct partition *p) {
+    if (p == NULL) {
+        return;
+    }
+    pthread_mutex_lock(&p->lock);
+    p->closing = 1;
+    pthread_cond_broadcast(&p->hwm_cond);
+    pthread_mutex_unlock(&p->lock);
 }
