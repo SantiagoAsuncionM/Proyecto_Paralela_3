@@ -1,5 +1,6 @@
 #include "mpi_cycle.h"
 #include "outbox.h"
+#include "controller.h"
 
 #include <errno.h>
 #include <mpi.h>
@@ -165,7 +166,7 @@ static void complete_pending(int req_id, const char *body, int len) {
     pthread_mutex_unlock(&g_pending_mutex);
 }
 
-static int send_now(int dest, int tag, int req_id, const void *body, int len) {
+int mpi_cycle_send(int dest, int tag, int req_id, const void *body, int len) {
     if (g_sending_count == MAX_SENDING) {
         return -1;
     }
@@ -224,7 +225,16 @@ static void receive_and_handle(MPI_Status *status) {
         complete_pending(header.req_id, body, header.len);
         break;
     case MSG_PING:
-        send_now(status->MPI_SOURCE, MSG_REPLY, header.req_id, "PONG", 4);
+        mpi_cycle_send(status->MPI_SOURCE, MSG_REPLY, header.req_id, "PONG", 4);
+        break;
+    case MSG_FORWARD:
+        handle_request(status->MPI_SOURCE, header.req_id, body, header.len);
+        break;
+    case MSG_META_UPDATE:
+        meta_update(status->MPI_SOURCE, body, header.len);
+        break;
+    case MSG_META_ACK:
+        meta_ack();
         break;
     default:
         break;
@@ -238,7 +248,7 @@ void mpi_cycle_run(void) {
         int worked = 0;
 
         while (g_sending_count < MAX_SENDING && outbox_pop(&g_outbox, &g_item)) {
-            send_now(g_item.dest, g_item.tag, g_item.req_id, g_item.body, g_item.len);
+            mpi_cycle_send(g_item.dest, g_item.tag, g_item.req_id, g_item.body, g_item.len);
             worked = 1;
         }
 

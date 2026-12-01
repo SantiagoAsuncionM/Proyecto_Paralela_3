@@ -4,9 +4,11 @@
 
 //Message types between brokers
 enum mpi_msg_type {
-    MSG_REPLY = 1,
-    MSG_PING  = 2
-    //TODO: other msg cases
+    MSG_REPLY       = 1,
+    MSG_PING        = 2,
+    MSG_FORWARD     = 3,
+    MSG_META_UPDATE = 4,
+    MSG_META_ACK    = 5
 };
 
 //Prepares outbox queue and pending table
@@ -27,3 +29,7 @@ int mpi_request(int dest, int type, const void *body, int len,
 //Sends a message to another broker, don't wait for reply
 //Returns 0 if queued, -1 if body too long
 int mpi_send_async(int dest, int type, const void *body, int len);
+
+//Sends a message inmediatetly, only from the main thread inside the MPI cycle
+//Returns 0 if sent, -1 if there is no room or memory
+int mpi_cycle_send(int dest, int type, int req_id, const void *body, int len);

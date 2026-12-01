@@ -3,7 +3,7 @@ CFLAGS = -std=c2x -Wall -Wextra -pedantic -O2 -pthread -Iinclude
 
 all: bin/brokerd
 
-bin/brokerd: src/brokerd.c src/mpi_cycle.c src/outbox.c src/metadata.c
+bin/brokerd: src/brokerd.c src/mpi_cycle.c src/outbox.c src/metadata.c src/controller.c
 	mkdir -p bin
 	$(CC) $(CFLAGS) -o $@ $^
 
@@ -15,7 +15,7 @@ bin/test_metadata: tests/test_metadata.c src/metadata.c
 	mkdir -p bin
 	$(CC) $(CFLAGS) -o $@ $^
 
-bin/test_ping: tests/test_ping.c src/mpi_cycle.c src/outbox.c
+bin/test_ping: tests/test_ping.c src/mpi_cycle.c src/outbox.c src/controller.c src/metadata.c
 	mkdir -p bin
 	$(CC) $(CFLAGS) -o $@ $^
 
