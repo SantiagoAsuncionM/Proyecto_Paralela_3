@@ -6,6 +6,7 @@
 #include "net_server.h"
 #include "net_util.h"
 #include "metadata.h"
+#include "mpi_cycle.h"
 #include <errno.h>
 #include <pthread.h>
 #include <signal.h>
@@ -16,6 +17,7 @@
 #include <unistd.h>
 #include <semaphore.h>
 #define LISTEN_BACKLOG 64
+#define CONTROLLER_RANK 0
 
 static pthread_t g_accept_thread;
 static int g_listen_fd = -1;
@@ -131,6 +133,7 @@ static void topic_list(char *response, size_t size){
 
 }
 
+
 //Gets the value of a key from a JSON line, returns 0 if found
 static int json_get_string(const char *json, const char *key, char *out, size_t max){
 
@@ -227,6 +230,36 @@ static int json_get_int(const char* json, const char* key, int* out){
 
 }
 
+//Asks the controller to create a topic, answers the client in JSON
+static void h_topic_create(const char *request, char *response, size_t size) {
+    char name[TOPIC_NAME_MAX];
+    int partitions = 0;
+    int replication = 0;
+
+    if (json_get_string(request, "topic", name, sizeof name) != 0 || json_get_int(request, "partitions", &partitions) != 0 || json_get_int(request, "replication", &replication) != 0) {
+        snprintf(response, size, "{\"status\":\"error\",\"msg\":\"missing fields\"}\n");
+        return;
+    }
+
+    char line[256];
+    snprintf(line, sizeof line, "TOPIC CREATE %s %d %d", name, partitions, replication);
+
+    char reply[256];
+    int len = mpi_request(CONTROLLER_RANK, MSG_FORWARD, line, (int)strlen(line), reply, (int)sizeof reply - 1);
+
+    if (len < 0) {
+        snprintf(response, size, "{\"status\":\"error\",\"msg\":\"controller timeout\"}\n");
+        return;
+    }
+    reply[len] = '\0';
+
+    if (strcmp(reply, "OK") == 0) {
+        snprintf(response, size, "{\"status\":\"ok\"}\n");
+    } else {
+        snprintf(response, size, "{\"status\":\"error\",\"msg\":\"%s\"}\n", reply);
+    }
+}
+
 //reads JSON requests line by line and answers each one
 static void *handle_connection(void *arg) {
     connection_t *conn = arg;
@@ -250,6 +283,9 @@ static void *handle_connection(void *arg) {
               
              topic_list(response, sizeof response);
 
+        }
+        else if(strcmp(op, "topic_create") == 0){
+            h_topic_create(linea, response, sizeof response);
         }
         else{
 

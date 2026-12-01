@@ -1,32 +1,37 @@
 #include "mpi_cycle.h"
 #include "net_server.h"
+#include "controller.h"
 
 #include <mpi.h>
 #include <stdio.h>
+#include <sys/stat.h>
+
 #define BASE_PORT 8080
 
 int main(int argc, char *argv[]) {
     int provided = 0;
     int rank = 0;
     int size = 0;
+    char data_dir[64];
 
     MPI_Init_thread(&argc, &argv, MPI_THREAD_FUNNELED, &provided);
     if (provided < MPI_THREAD_FUNNELED) {
         fprintf(stderr, "error: MPI_THREAD_FUNNELED no soportado\n");
         MPI_Abort(MPI_COMM_WORLD, 1);
     }
-
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
-    unsigned short port = (unsigned short)(BASE_PORT + rank);
     MPI_Comm_size(MPI_COMM_WORLD, &size);
+    unsigned short port = (unsigned short)(BASE_PORT + rank);
 
     mpi_cycle_init();
 
-    if(net_server_start(port) != 0){
-      
-       fprintf(stderr, "ERROR al iniciar el server en el proceso %d \n", rank);
-       MPI_Abort(MPI_COMM_WORLD, 1);
+    mkdir("data", 0755);
+    snprintf(data_dir, sizeof(data_dir), "data/b%d", rank);
+    init_controller(rank, size, data_dir);
 
+    if (net_server_start(port) != 0) {
+        fprintf(stderr, "ERROR al iniciar el server en el proceso %d\n", rank);
+        MPI_Abort(MPI_COMM_WORLD, 1);
     }
 
     if (rank == 0) {
