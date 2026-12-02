@@ -3,7 +3,7 @@ CFLAGS = -std=c2x -Wall -Wextra -pedantic -O2 -pthread -Iinclude
 
 all: bin/brokerd bin/mbcli
 
-bin/brokerd: src/brokerd.c src/mpi_cycle.c src/outbox.c src/metadata.c src/controller.c src/partition.c src/partition_table.c src/net_server.c src/net_util.c
+bin/brokerd: src/brokerd.c src/mpi_cycle.c src/outbox.c src/metadata.c src/controller.c src/partition.c src/partition_table.c src/net_server.c src/net_util.c src/groups.c
 	mkdir -p bin
 	$(CC) $(CFLAGS) -o $@ $^
 

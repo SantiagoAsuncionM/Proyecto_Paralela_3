@@ -7,6 +7,7 @@
 #include "net_util.h"
 #include "metadata.h"
 #include "mpi_cycle.h"
+#include "groups.h"
 #include "partition_table.h"
 #include <errno.h>
 #include <pthread.h>
@@ -24,7 +25,6 @@ static pthread_t g_accept_thread;
 static int g_listen_fd = -1;
 static int g_closing = 0;
 static pthread_mutex_t g_closing_mutex = PTHREAD_MUTEX_INITIALIZER;
-
 static int active_handlers = 0;
 static pthread_mutex_t handlers_mutex = PTHREAD_MUTEX_INITIALIZER;
 static sem_t handlers_zero;
@@ -38,6 +38,27 @@ int net_server_is_paused(void) {
     int paused = g_paused;
     pthread_mutex_unlock(&g_paused_mutex);
     return paused;
+}
+
+//Group requests are only answered by the coordinator
+static int not_coordinator(char *response, size_t size) {
+    if (g_rank != CONTROLLER_RANK) {
+        snprintf(response, size, "{\"status\":\"ERROR\",\"msg\":\"not coordinator\"}\n");
+        return 1;
+    }
+    return 0;
+}
+
+//Copies len bytes of text into out
+static void json_escape_len(const char *text, uint32_t len, char *out, size_t max) {
+    size_t used = 0;
+    for (uint32_t i = 0; i < len && used + 2 < max; i++) {
+        if (text[i] == '"' || text[i] == '\\') {
+            out[used++] = '\\';
+        }
+        out[used++] = text[i];
+    }
+    out[used] = '\0';
 }
 
 //Pauses or resumes the broker
@@ -152,102 +173,6 @@ static void topic_list(char *response, size_t size){
 }
 
 
-//Gets the value of a key from a JSON line, returns 0 if found
-static int json_get_string(const char *json, const char *key, char *out, size_t max){
-
-    char pattern[80];
-    snprintf(pattern, sizeof pattern, "\"%s\"", key);
-
-    const char* p = strstr(json, pattern);
-   
-    if(p == NULL){
-        return -1;
-    }
-
-    p += strlen(pattern);
-
-    while(*p ==' ' ){
-        p++;
-    }
- 
-    if(*p != ':'){
-        return -1;
-    }    
-
-    p++;
-    while (*p == ' ') {     
-        p++;
-    }
-    if (*p != '"') {        
-        return -1;
-    }
-    p++;                    
-    size_t i = 0;
-    while(*p != '"' && *p != '\0'){
-
-        if(*p == '\\'){
-            p++;
-            if(*p == '\0'){
-                return -1;
-            }
-        }
-
-        if(i < max-1){
-            out[i++] = *p;
-        }
-      p++;
-
-    }
- 
-     if(*p != '"'){
-        return -1;
-     }
-
-     out[i] = '\0';
-     return 0;
-
-}
-
-//Gets an int value of a key from a JSON line, returns 0 if found
-static int json_get_int(const char* json, const char* key, int* out){
-
-
-     char pattern[80];
-    snprintf(pattern, sizeof pattern, "\"%s\"", key);
-
-    const char* p = strstr(json, pattern);
-   
-    if(p == NULL){
-        return -1;
-    }
-
-    p += strlen(pattern);
-
-    while(*p ==' ' ){
-        p++;
-    }
- 
-    if(*p != ':'){
-        return -1;
-    }    
-
-    p++;
-    while (*p == ' ') {     
-        p++;
-    }
-    char *end = NULL;
-    long value = strtol(p, &end, 10);
-
-    if (end == p) {     // no number was found
-        return -1;
-    }
-
-    *out = (int)value;
-    return 0;
-    
-
-}
-
 //Asks the controller to create a topic, answers the client in JSON
 static void h_topic_create(const char *request, char *response, size_t size) {
     char name[TOPIC_NAME_MAX];
@@ -273,10 +198,20 @@ static void h_topic_create(const char *request, char *response, size_t size) {
 
     if (strcmp(reply, "OK") == 0) {
         snprintf(response, size, "{\"status\":\"ok\"}\n");
-    } else {
-        snprintf(response, size, "{\"status\":\"error\",\"msg\":\"%s\"}\n", reply);
+    } 
+    else {
+ 
+        const char *msg = reply;
+        if (strncmp(reply, "ERROR: ", 7) == 0) {
+            msg = reply + 7;
+        }
+        snprintf(response, size, "{\"status\":\"error\",\"msg\":\"%s\"}\n", msg);
     }
+
+         
+
 }
+
 
 //Describes a topic: leader, replicas, hw and log end of each partition
 static void h_topic_describe(const char *request, char *response, size_t size){
@@ -487,6 +422,203 @@ static void h_broker_resume(const char *request, char *response, size_t size) {
     snprintf(response, size, "{\"status\":\"ok\",\"msg\":\"broker %d resumed\"}\n", g_rank);
 }
 
+//A consumer joins a group, answers its member id
+static void h_group_join(const char *request, char *response, size_t size) {
+    char group[GROUP_NAME_MAX];
+    char name[TOPIC_NAME_MAX];
+    struct topic_meta topic;
+
+    if (not_coordinator(response, size)) {
+        return;
+    }
+    if (json_get_string(request, "group", group, sizeof group) != 0 || json_get_string(request, "topic", name, sizeof name) != 0) {
+        snprintf(response, size, "{\"status\":\"ERROR\",\"msg\":\"missing fields\"}\n");
+        return;
+    }
+
+    if (find_topic(name, &topic) == 0) {
+        snprintf(response, size, "{\"status\":\"ERROR\",\"msg\":\"topic not found\"}\n");
+        return;
+    }
+
+    int id = group_join(group, name, topic.partitions);
+    if (id < 0) {
+        snprintf(response, size, "{\"status\":\"ERROR\",\"msg\":\"cannot join group\"}\n");
+        return;
+    }
+    snprintf(response, size, "{\"status\":\"ok\",\"member\":%d}\n", id);
+}
+
+//Answers the partitions of a member and where to continue reading each one
+static void h_group_sync(const char *request, char *response, size_t size) {
+    char group[GROUP_NAME_MAX];
+    int member = 0;
+
+    if (not_coordinator(response, size)) {
+        return;
+    }
+    if (json_get_string(request, "group", group, sizeof group) != 0 || json_get_int(request, "member", &member) != 0) {
+        snprintf(response, size, "{\"status\":\"ERROR\",\"msg\":\"missing fields\"}\n");
+        return;
+    }
+
+    int parts[MAX_PARTITIONS];
+    int generation = 0;
+    int count = group_sync(group, member, &generation, parts, MAX_PARTITIONS);
+    if (count < 0) {
+        snprintf(response, size, "{\"status\":\"ERROR\",\"msg\":\"unknown member\"}\n");
+        return;
+    }
+
+    int used = snprintf(response, size, "{\"status\":\"ok\",\"generation\":%d,\"partitions\":[", generation);
+    for (int i = 0; i < count; i++) {
+        if (i > 0) {
+            used += snprintf(response + used, size - (size_t)used, ",");
+        }
+        used += snprintf(response + used, size - (size_t)used, "{\"partition\":%d,\"committed\":%lld}", parts[i], group_committed(group, parts[i]));
+    }
+    snprintf(response + used, size - (size_t)used, "]}\n");
+}
+
+
+
+//Saves the processed offset
+static void h_group_commit(const char *request, char *response, size_t size) {
+    char group[GROUP_NAME_MAX];
+    int member = 0;
+    int generation = 0;
+    int partition = 0;
+    int offset = 0;
+
+    if (not_coordinator(response, size)) {
+        return;
+    }
+
+    if (json_get_string(request, "group", group, sizeof group) != 0 || json_get_int(request, "member", &member) != 0|| json_get_int(request, "generation", &generation) != 0
+        || json_get_int(request, "partition", &partition) != 0
+        || json_get_int(request, "offset", &offset) != 0) {
+
+        snprintf(response, size, "{\"status\":\"ERROR\",\"msg\":\"missing fields\"}\n");
+        return;
+    }
+    
+    if (group_commit(group, member, generation, partition, offset) != 0) {
+        snprintf(response, size, "{\"status\":\"ERROR\",\"msg\":\"rebalance\"}\n");
+        return;
+    }
+
+    snprintf(response, size, "{\"status\":\"ok\"}\n");
+}
+
+//Reads messages of one partition from an offset, only up to the high watermark
+static void h_consume(const char *request, char *response, size_t size) {
+    char name[TOPIC_NAME_MAX];
+    int p = 0;
+    int from = 0;
+    struct topic_meta topic;
+
+    if (json_get_string(request, "topic", name, sizeof name) != 0 || json_get_int(request, "partition", &p) != 0 || json_get_int(request, "offset", &from) != 0) {
+        snprintf(response, size, "{\"status\":\"ERROR\",\"msg\":\"missing fields\"}\n");
+        return;
+    }
+
+    if (find_topic(name, &topic) == 0 || p < 0 || p >= topic.partitions) {
+        snprintf(response, size, "{\"status\":\"ERROR\",\"msg\":\"topic or partition not found\"}\n");
+        return;
+    }
+
+    // only the leader serves the messages
+    int leader = topic.parts[p].brokers[0];
+    if (leader != g_rank) {
+        snprintf(response, size, "{\"status\":\"ERROR\",\"msg\":\"not leader\",\"leader\":%d,\"partition\":%d}\n", leader, p);
+        return;
+    }
+
+    struct partition *part = partition_table_find(name, p);
+    if (part == NULL) {
+        snprintf(response, size, "{\"status\":\"ERROR\",\"msg\":\"partition not open\"}\n");
+        return;
+    }
+
+    if (from < 0) {
+        from = (int)partition_high_watermark(part);
+    }
+
+    struct partition_message msgs[32];
+    char buf[8192];
+    int count = 0;
+    int status = partition_read(part, (uint64_t)from, 32, buf, sizeof buf, msgs, &count);
+
+    if (status == PART_ERR_OUT_OF_RANGE) {
+        snprintf(response, size, "{\"status\":\"ERROR\",\"msg\":\"offset out of range\"}\n");
+        return;
+    }
+
+    if (status != PART_OK) {
+        snprintf(response, size, "{\"status\":\"ERROR\",\"msg\":\"read failed\"}\n");
+        return;
+    }
+
+    size_t used = (size_t)snprintf(response, size, "{\"status\":\"ok\",\"messages\":[");
+    uint64_t next = (uint64_t)from;
+
+    for (int i = 0; i < count; i++) {
+        char value[2048];
+        json_escape_len(msgs[i].value, msgs[i].value_len, value, sizeof value);
+
+        char item[2200];
+        int len = 0;
+
+        if (i > 0) {
+            len = snprintf(item, sizeof item, ",{\"offset\":%llu,\"value\":\"%s\"}", (unsigned long long)msgs[i].offset, value);
+        } 
+        else {
+            len = snprintf(item, sizeof item, "{\"offset\":%llu,\"value\":\"%s\"}",(unsigned long long)msgs[i].offset, value);
+        }
+
+        if (len < 0 || used + (size_t)len + 32 >= size) {
+            break;
+        }
+
+        memcpy(response + used, item, (size_t)len);
+        used += (size_t)len;
+        next = msgs[i].offset + 1;
+    }
+
+    snprintf(response + used, size - used, "],\"next\":%llu}\n", (unsigned long long)next);
+}
+
+//Shows who has each partition of a group
+static void h_group_describe(const char *request, char *response, size_t size) {
+    char group[GROUP_NAME_MAX];
+    char topic[TOPIC_NAME_MAX];
+    int owner[MAX_PARTITIONS];
+    long long committed[MAX_PARTITIONS];
+
+    if (not_coordinator(response, size)) {
+        return;
+    }
+    if (json_get_string(request, "group", group, sizeof group) != 0) {
+        snprintf(response, size, "{\"status\":\"ERROR\",\"msg\":\"missing fields\"}\n");
+        return;
+    }
+
+    int count = group_describe(group, topic, sizeof topic, owner, committed, MAX_PARTITIONS);
+    if (count < 0) {
+        snprintf(response, size, "{\"status\":\"ERROR\",\"msg\":\"group not found\"}\n");
+        return;
+    }
+
+    int used = snprintf(response, size, "{\"status\":\"ok\",\"topic\":\"%s\",\"partitions\":[", topic);
+    for (int p = 0; p < count; p++) {
+        if (p > 0) {
+            used += snprintf(response + used, size - (size_t)used, ",");
+        }
+        used += snprintf(response + used, size - (size_t)used, "{\"partition\":%d,\"member\":%d,\"committed\":%lld}", p, owner[p], committed[p]);
+    }
+    snprintf(response + used, size - (size_t)used, "]}\n");
+}
+
 //reads JSON requests line by line and answers each one
 static void *handle_connection(void *arg) {
     connection_t *conn = arg;
@@ -505,7 +637,6 @@ static void *handle_connection(void *arg) {
         if(json_get_string(linea, "op", op, sizeof op) != 0){
           
          snprintf(response, sizeof response, "{\"status\":\"error\",\"msg\":\"invalid json\"}\n");    
-
 
         }
         else if(strcmp(op, "send") == 0){
@@ -533,6 +664,21 @@ static void *handle_connection(void *arg) {
         else if (strcmp(op, "broker_resume") == 0) {
             h_broker_resume(linea, response, sizeof response);
         }
+        else if(strcmp(op, "group_join") == 0){
+            h_group_join(linea, response, sizeof response);
+        }
+        else if (strcmp(op, "group_sync") == 0) {
+            h_group_sync(linea, response, sizeof response);
+        }
+        else if (strcmp(op, "group_commit") == 0) {
+            h_group_commit(linea, response, sizeof response);
+        }
+        else if (strcmp(op, "consume") == 0) {
+            h_consume(linea, response, sizeof response);
+        }
+        else if (strcmp(op, "group_describe") == 0) {
+            h_group_describe(linea, response, sizeof response);
+        }    
         else{
 
             snprintf(response, sizeof response, "{\"status\":\"error\",\"msg\":\"unknown op\"}\n");
