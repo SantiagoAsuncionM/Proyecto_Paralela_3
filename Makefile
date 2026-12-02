@@ -1,9 +1,9 @@
 CC = mpicc
 CFLAGS = -std=c2x -Wall -Wextra -pedantic -O2 -pthread -Iinclude
 
-all: bin/brokerd
+all: bin/brokerd bin/mbcli
 
-bin/brokerd: src/brokerd.c src/mpi_cycle.c src/outbox.c src/metadata.c src/controller.c src/partition.c src/partition_table.c
+bin/brokerd: src/brokerd.c src/mpi_cycle.c src/outbox.c src/metadata.c src/controller.c src/partition.c src/partition_table.c src/net_server.c src/net_util.c
 	mkdir -p bin
 	$(CC) $(CFLAGS) -o $@ $^
 
@@ -20,6 +20,10 @@ bin/test_ping: tests/test_ping.c src/mpi_cycle.c src/outbox.c src/controller.c s
 	$(CC) $(CFLAGS) -o $@ $^
 
 bin/test_controller: tests/test_controller.c src/mpi_cycle.c src/outbox.c src/controller.c src/metadata.c src/partition.c src/partition_table.c
+	mkdir -p bin
+	$(CC) $(CFLAGS) -o $@ $^
+
+bin/mbcli: src/mbcli.c src/net_util.c
 	mkdir -p bin
 	$(CC) $(CFLAGS) -o $@ $^
 
