@@ -2,6 +2,8 @@
 #include "net_server.h"
 #include "controller.h"
 #include "partition_table.h"
+#include "replication.h"
+#include "lifecycle.h"
 
 #include <mpi.h>
 #include <stdio.h>
@@ -40,6 +42,8 @@ int main(int argc, char *argv[]) {
         fprintf(stderr, "ERROR al iniciar el server en el proceso %d\n", rank);
         MPI_Abort(MPI_COMM_WORLD, 1);
     }
+    replication_init(rank);
+    replication_start();
 
     if (rank == 0) {
         printf("broker %d de %d listo (controlador) en puerto %d\n", rank, size, port);
@@ -47,11 +51,13 @@ int main(int argc, char *argv[]) {
         printf("broker %d de %d listo en puerto %d\n", rank, size, port);
     }
     fflush(stdout);
-
+    lifecycle_init(rank, size);
     mpi_cycle_run();
 
     net_server_stop();
     partition_table_begin_close_all();
+    replication_stop();
+    replication_request_stop();
     net_server_wait();
     partition_table_close_all();
 

@@ -1,6 +1,8 @@
 #include "mpi_cycle.h"
 #include "outbox.h"
 #include "controller.h"
+#include "lifecycle.h"
+#include "replication.h"
 
 #include <errno.h>
 #include <mpi.h>
@@ -219,7 +221,10 @@ static void receive_and_handle(MPI_Status *status) {
         return;
     }
     char *body = g_recv_buffer + sizeof(header);
-
+    if (lifecycle_is_paused() && (status->MPI_TAG != MSG_RESUME)
+        && (status->MPI_TAG != MSG_SHUTDOWN)) {
+        return;
+    }
     switch (status->MPI_TAG) {
     case MSG_REPLY:
         complete_pending(header.req_id, body, header.len);
@@ -236,8 +241,13 @@ static void receive_and_handle(MPI_Status *status) {
     case MSG_META_ACK:
         meta_ack();
         break;
+    case MSG_FETCH:
+        replication_handle_fetch(status->MPI_SOURCE, header.req_id, body, header.len);
+        break;
+    case MSG_PAUSE:
+    case MSG_RESUME:
     case MSG_SHUTDOWN:
-        mpi_cycle_stop();
+        lifecycle_handle(status->MPI_SOURCE, header.req_id, status->MPI_TAG);
         break;
     default:
         break;

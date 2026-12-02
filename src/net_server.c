@@ -9,6 +9,7 @@
 #include "mpi_cycle.h"
 #include "groups.h"
 #include "partition_table.h"
+#include "lifecycle.h"
 #include <errno.h>
 #include <pthread.h>
 #include <signal.h>
@@ -29,15 +30,10 @@ static int active_handlers = 0;
 static pthread_mutex_t handlers_mutex = PTHREAD_MUTEX_INITIALIZER;
 static sem_t handlers_zero;
 static int g_rank = 0;
-static int g_paused = 0;
-static pthread_mutex_t g_paused_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 //Returns 1 if the broker is paused
 int net_server_is_paused(void) {
-    pthread_mutex_lock(&g_paused_mutex);
-    int paused = g_paused;
-    pthread_mutex_unlock(&g_paused_mutex);
-    return paused;
+    return lifecycle_is_paused();
 }
 
 //Group requests are only answered by the coordinator
@@ -59,13 +55,6 @@ static void json_escape_len(const char *text, uint32_t len, char *out, size_t ma
         out[used++] = text[i];
     }
     out[used] = '\0';
-}
-
-//Pauses or resumes the broker
-static void set_paused(int value) {
-    pthread_mutex_lock(&g_paused_mutex);
-    g_paused = value;
-    pthread_mutex_unlock(&g_paused_mutex);
 }
 
 static int is_closing(void) {
@@ -167,9 +156,6 @@ static void topic_list(char *response, size_t size){
     if (written < 0 || (size_t)written >= size - used) {
         snprintf(response, size, "{\"status\":\"error\",\"msg\":\"response too long\"}\n");
     }
-
-    
-
 }
 
 
@@ -198,18 +184,15 @@ static void h_topic_create(const char *request, char *response, size_t size) {
 
     if (strcmp(reply, "OK") == 0) {
         snprintf(response, size, "{\"status\":\"ok\"}\n");
-    } 
+    }
     else {
- 
+        // the controller already starts with "ERROR: ", remove it
         const char *msg = reply;
         if (strncmp(reply, "ERROR: ", 7) == 0) {
             msg = reply + 7;
         }
         snprintf(response, size, "{\"status\":\"error\",\"msg\":\"%s\"}\n", msg);
     }
-
-         
-
 }
 
 
@@ -239,62 +222,60 @@ static void h_topic_describe(const char *request, char *response, size_t size){
 
     for (int p = 0; p < topic.partitions; p++){
 
-          char replicas[64] = "";
-          size_t rused = 0;
-          for(int r = 1; r<topic.replication; r++){
+        // replicas: every broker after the leader, separated by spaces
+        char replicas[64] = "";
+        size_t rused = 0;
+        for(int r = 1; r<topic.replication; r++){
 
-             if(r>1){
-               int w = snprintf(replicas + rused, sizeof replicas - rused, " ");
-               if(w > 0 && (size_t)w < sizeof replicas - rused){
-                  rused += (size_t)w;
-               }
-             }
-             int w = snprintf(replicas + rused, sizeof replicas - rused, "%d", topic.parts[p].brokers[r]);
-             if(w > 0 && (size_t)w < sizeof replicas - rused){
+            if(r>1){
+                int w = snprintf(replicas + rused, sizeof replicas - rused, " ");
+                if(w > 0 && (size_t)w < sizeof replicas - rused){
+                    rused += (size_t)w;
+                }
+            }
+            int w = snprintf(replicas + rused, sizeof replicas - rused, "%d", topic.parts[p].brokers[r]);
+            if(w > 0 && (size_t)w < sizeof replicas - rused){
                 rused += (size_t)w;
-             }
-
+            }
         }
 
-    long long hw = -1;
-    long long log_end = -1;
-    char in_sync[64];
-    snprintf(in_sync, sizeof in_sync, "%s", replicas);
+        long long hw = -1;
+        long long log_end = -1;
+        char in_sync[64];
+        snprintf(in_sync, sizeof in_sync, "%s", replicas);
 
-    struct partition* part = partition_table_find(name, p);
-    if(part != NULL){
+        struct partition* part = partition_table_find(name, p);
+        if(part != NULL){
 
-        struct partition_info info;
-        partition_get_info(part, &info);
-        hw = (long long)info.high_watermark;
-        log_end = (long long)info.log_end;
+            struct partition_info info;
+            partition_get_info(part, &info);
+            hw = (long long)info.high_watermark;
+            log_end = (long long)info.log_end;
 
-        //only the leader knows which replicas are in sync
-        if(topic.parts[p].brokers[0] == g_rank){
-            size_t uused = 0;
-            in_sync[0] = '\0';
+            //only the leader knows which replicas are in sync
+            if(topic.parts[p].brokers[0] == g_rank){
+                size_t uused = 0;
+                in_sync[0] = '\0';
 
-            for(int i = 0; i< info.replica_count; i++){
+                for(int i = 0; i< info.replica_count; i++){
 
-               if(info.in_sync[i]){
+                    if(info.in_sync[i]){
 
-                  if(uused > 0){
-                    int w = snprintf(in_sync + uused, sizeof in_sync - uused, " ");
-                    if(w > 0 && (size_t)w < sizeof in_sync - uused){
-                       
-                        uused += (size_t)w;
+                        if(uused > 0){
+                            int w = snprintf(in_sync + uused, sizeof in_sync - uused, " ");
+                            if(w > 0 && (size_t)w < sizeof in_sync - uused){
+                                uused += (size_t)w;
+                            }
+                        }
+
+                        int w = snprintf(in_sync + uused, sizeof in_sync - uused, "%d", info.replicas[i]);
+
+                        if(w > 0 && (size_t)w < sizeof in_sync - uused){
+                            uused += (size_t)w;
+                        }
                     }
-                  }
-
-                  int w = snprintf(in_sync + uused, sizeof in_sync - uused, "%d", info.replicas[i]);
-
-                  if(w > 0 && (size_t)w < sizeof in_sync - uused){
-                    uused += (size_t)w;
-                  }
-               }
+                }
             }
-           }
-
         }
 
         // comma before every partition except the first one
@@ -331,32 +312,32 @@ static void h_produce(const char *request, char *response, size_t size){
     char key[PARTITION_KEY_MAX];
     char value[1024];
     char acks[8] = "1";
-    struct topic_meta topic;  
+    struct topic_meta topic;
 
     if(json_get_string(request, "topic", name, sizeof name) != 0 || json_get_string(request, "value", value, sizeof value) != 0){
+        snprintf(response, size, "{\"status\":\"ERROR\",\"msg\":\"missing fields\"}\n");
+        return;
+    }
 
-     snprintf(response, size, "{\"status\":\"ERROR\",\"msg\":\"missing fields\"}\n");
-        return;  
-    }     
-
-    int key_len = 0;
+    uint32_t key_len = 0;
     if(json_get_string(request, "key", key, sizeof key) == 0){
-        key_len = strlen(key);
+        key_len = (uint32_t)strlen(key);
     }
 
     json_get_string(request, "acks", acks, sizeof acks);
-
 
     if (find_topic(name, &topic) == 0) {
         snprintf(response, size, "{\"status\":\"ERROR\",\"msg\":\"topic not found\"}\n");
         return;
     }
 
+    // if the client already knows the partition (after a redirect), use it
     int p = -1;
     if (json_get_int(request, "partition", &p) != 0 || p < 0 || p >= topic.partitions) {
         p = partition_choose(key, key_len, topic.partitions);
     }
 
+    // only the leader can write, otherwise tell the client who it is
     int leader = topic.parts[p].brokers[0];
     if (leader != g_rank) {
         snprintf(response, size, "{\"status\":\"error\",\"msg\":\"not leader\",\"leader\":%d,\"partition\":%d}\n", leader, p);
@@ -375,15 +356,16 @@ static void h_produce(const char *request, char *response, size_t size){
         return;
     }
 
+    // acks=all: wait until every in-sync replica has it
     if (strcmp(acks, "all") == 0 && partition_wait_hwm(part, offset, 5000) != PART_OK) {
         snprintf(response, size, "{\"status\":\"ERROR\",\"msg\":\"replication timeout\"}\n");
         return;
     }
 
-      snprintf(response, size, "{\"status\":\"ok\",\"partition\":%d,\"offset\":%llu}\n", p, (unsigned long long)offset);
-} 
+    snprintf(response, size, "{\"status\":\"ok\",\"partition\":%d,\"offset\":%llu}\n", p, (unsigned long long)offset);
+}
 
-//Asks the controller to shut down 
+//Asks the controller to shut down
 static void h_shutdown(char *response, size_t size) {
     char reply[64];
     int len = mpi_request(CONTROLLER_RANK, MSG_FORWARD, "SHUTDOWN", 8, reply, (int)sizeof reply - 1);
@@ -393,34 +375,42 @@ static void h_shutdown(char *response, size_t size) {
     }
     reply[len] = '\0';
 
-    if (strcmp(reply, "OK") == 0) {
+    if (lifecycle_shutdown_cluster() == 0) {
         snprintf(response, size, "{\"status\":\"ok\",\"msg\":\"BYE\"}\n");
-    } else {
+    } 
+    else {
         snprintf(response, size, "{\"status\":\"ERROR\",\"msg\":\"%s\"}\n", reply);
     }
 }
 
-//Pauses this broker
+//Pauses a broker
 static void h_broker_pause(const char *request, char *response, size_t size) {
     int id = -1;
-    if (json_get_int(request, "id", &id) != 0 || id != g_rank) {
+    if (json_get_int(request, "id", &id) != 0 || id < 0) {
         snprintf(response, size, "{\"status\":\"ERROR\",\"msg\":\"wrong broker id\"}\n");
-        return;
+    } 
+    else if (lifecycle_pause_broker(id) != 0) {
+        snprintf(response, size, "{\"status\":\"ERROR\",\"msg\":\"pause failed\"}\n");
+    } 
+    else {
+        snprintf(response, size, "{\"status\":\"ok\",\"msg\":\"broker %d paused\"}\n", id);
     }
-    set_paused(1);
-    snprintf(response, size, "{\"status\":\"ok\",\"msg\":\"broker %d paused\"}\n", g_rank);
 }
 
-//Resumes this broker
+//Resumes a broker
 static void h_broker_resume(const char *request, char *response, size_t size) {
     int id = -1;
-    if (json_get_int(request, "id", &id) != 0 || id != g_rank) {
+    if (json_get_int(request, "id", &id) != 0 || id < 0) {
         snprintf(response, size, "{\"status\":\"ERROR\",\"msg\":\"wrong broker id\"}\n");
-        return;
+    } 
+    else if (lifecycle_resume_broker(id) != 0) {
+        snprintf(response, size, "{\"status\":\"ERROR\",\"msg\":\"resume failed\"}\n");
+    } 
+    else {
+        snprintf(response, size, "{\"status\":\"ok\",\"msg\":\"broker %d resumed\"}\n", id);
     }
-    set_paused(0);
-    snprintf(response, size, "{\"status\":\"ok\",\"msg\":\"broker %d resumed\"}\n", g_rank);
 }
+
 
 //A consumer joins a group, answers its member id
 static void h_group_join(const char *request, char *response, size_t size) {
@@ -480,8 +470,6 @@ static void h_group_sync(const char *request, char *response, size_t size) {
     snprintf(response + used, size - (size_t)used, "]}\n");
 }
 
-
-
 //Saves the processed offset
 static void h_group_commit(const char *request, char *response, size_t size) {
     char group[GROUP_NAME_MAX];
@@ -494,14 +482,14 @@ static void h_group_commit(const char *request, char *response, size_t size) {
         return;
     }
 
-    if (json_get_string(request, "group", group, sizeof group) != 0 || json_get_int(request, "member", &member) != 0|| json_get_int(request, "generation", &generation) != 0
+    if (json_get_string(request, "group", group, sizeof group) != 0 || json_get_int(request, "member", &member) != 0
+        || json_get_int(request, "generation", &generation) != 0
         || json_get_int(request, "partition", &partition) != 0
         || json_get_int(request, "offset", &offset) != 0) {
-
         snprintf(response, size, "{\"status\":\"ERROR\",\"msg\":\"missing fields\"}\n");
         return;
     }
-    
+
     if (group_commit(group, member, generation, partition, offset) != 0) {
         snprintf(response, size, "{\"status\":\"ERROR\",\"msg\":\"rebalance\"}\n");
         return;
@@ -571,7 +559,7 @@ static void h_consume(const char *request, char *response, size_t size) {
 
         if (i > 0) {
             len = snprintf(item, sizeof item, ",{\"offset\":%llu,\"value\":\"%s\"}", (unsigned long long)msgs[i].offset, value);
-        } 
+        }
         else {
             len = snprintf(item, sizeof item, "{\"offset\":%llu,\"value\":\"%s\"}",(unsigned long long)msgs[i].offset, value);
         }
@@ -619,44 +607,40 @@ static void h_group_describe(const char *request, char *response, size_t size) {
     snprintf(response + used, size - (size_t)used, "]}\n");
 }
 
-//reads JSON requests line by line and answers each one
+//Reads JSON requests line by line and answers each one
 static void *handle_connection(void *arg) {
     connection_t *conn = arg;
-    char linea[512];
-    char response[4096] = {0};
+    char linea[4096];
+    char response[16384] = {0};
     char op[32];
 
     while(!is_closing() && nu_read_line(conn->file_descriptor, linea, sizeof linea) >=0){
 
-
         //if its paused, behave like a dead broker, only resume is answered
-        if (json_get_string(linea, "op", op, sizeof op) == 0 && net_server_is_paused() && strcmp(op, "broker_resume") != 0) {
+        if (json_get_string(linea, "op", op, sizeof op) == 0 && lifecycle_is_paused() && strcmp(op, "broker_resume") != 0) {
             break;
         }
-  
-        if(json_get_string(linea, "op", op, sizeof op) != 0){
-          
-         snprintf(response, sizeof response, "{\"status\":\"error\",\"msg\":\"invalid json\"}\n");    
 
+        if(json_get_string(linea, "op", op, sizeof op) != 0){
+            snprintf(response, sizeof response, "{\"status\":\"error\",\"msg\":\"invalid json\"}\n");
         }
         else if(strcmp(op, "send") == 0){
-               snprintf(response, sizeof response, "{\"status\":\"ok\",\"msg\":\"received\"}\n");
+            snprintf(response, sizeof response, "{\"status\":\"ok\",\"msg\":\"received\"}\n");
         }
         else if(strcmp(op, "topic_list") == 0){
-
             topic_list(response, sizeof response);
         }
         else if(strcmp(op, "topic_create") == 0){
             h_topic_create(linea, response, sizeof response);
         }
         else if(strcmp(op, "topic_describe") == 0) {
-            h_topic_describe(linea, response, sizeof response); 
+            h_topic_describe(linea, response, sizeof response);
         }
         else if (strcmp(op, "produce") == 0) {
             h_produce(linea, response, sizeof response);
-        } 
+        }
         else if (strcmp(op, "shutdown") == 0) {
-          h_shutdown(response, sizeof response);
+            h_shutdown(response, sizeof response);
         }
         else if (strcmp(op, "broker_pause") == 0) {
             h_broker_pause(linea, response, sizeof response);
@@ -678,32 +662,28 @@ static void *handle_connection(void *arg) {
         }
         else if (strcmp(op, "group_describe") == 0) {
             h_group_describe(linea, response, sizeof response);
-        }    
+        }
         else{
-
             snprintf(response, sizeof response, "{\"status\":\"error\",\"msg\":\"unknown op\"}\n");
         }
 
         if(nu_write_all(conn->file_descriptor, response, strlen(response)) < 0){
-
             break;
         }
-
     }
 
     close(conn->file_descriptor);
     free(conn);
     handler_exit();
     return NULL;
-
 }
 
-//waits for clients and starts a thread for each one
+//Waits for clients and starts a thread for each one
 static void* accept_loop(void* arg){
 
-   (void)arg;
+    (void)arg;
 
-   unsigned long accepted = 0;
+    unsigned long accepted = 0;
 
     while (!is_closing()) {
 
@@ -715,20 +695,20 @@ static void* accept_loop(void* arg){
             break;
         }
         connection_t *conn = malloc(sizeof(connection_t));
-        
+
         if (conn == NULL)
         {
             fprintf(stderr, "out of memory, dropping connection\n");
             close(client_file_descriptor);
             continue;
         }
-        
+
         conn->file_descriptor = client_file_descriptor;
         conn->connection_id = ++accepted;
         handler_enter();
-        
+
         pthread_t thread_id;
-        
+
         int pthread_created = pthread_create(&thread_id, NULL, handle_connection, conn);
 
         if (pthread_created != 0) {
@@ -740,20 +720,19 @@ static void* accept_loop(void* arg){
             continue;
         }
         pthread_created = pthread_detach(thread_id);
-        
+
         if (pthread_created != 0) {
             fprintf(stderr, "pthread_detach failed %s\n", strerror(pthread_created));
         }
     }
 
     request_shutdown();
-   
-    return NULL;
 
+    return NULL;
 }
 
 int net_server_start(unsigned short port, int rank){
-    
+
     g_rank = rank;
 
     if(install_signal_handlers() == -1){
@@ -769,34 +748,27 @@ int net_server_start(unsigned short port, int rank){
         return -1;
     }
 
-     int pthread_created = pthread_create(&g_accept_thread, NULL, accept_loop, NULL);
+    int pthread_created = pthread_create(&g_accept_thread, NULL, accept_loop, NULL);
 
-     if(pthread_created != 0){
+    if(pthread_created != 0){
         close(g_listen_fd);
-        g_listen_fd = -1;  
+        g_listen_fd = -1;
         sem_destroy(&handlers_zero);
         return -1;
-     }
+    }
 
-
-     return 0;
-
-
+    return 0;
 }
 
 
 void net_server_stop(void){
-
- request_shutdown();
-
+    request_shutdown();
 }
 
 void net_server_wait(void){
-
- pthread_join(g_accept_thread, NULL);
- close(g_listen_fd);
- g_listen_fd = -1;
- wait_handlers();
- sem_destroy(&handlers_zero);
-
+    pthread_join(g_accept_thread, NULL);
+    close(g_listen_fd);
+    g_listen_fd = -1;
+    wait_handlers();
+    sem_destroy(&handlers_zero);
 }

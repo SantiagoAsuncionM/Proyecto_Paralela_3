@@ -1,0 +1,15 @@
+#pragma once
+
+#include "metadata.h"
+
+void replication_init(int rank);
+
+int replication_start(void);
+
+//returns how many fetchers were requested, or -1 on error.
+int replication_start_topic(const struct topic_meta *topic);
+void replication_handle_fetch(int source, int req_id, const char *body, int len);
+
+void replication_set_paused(int paused);
+void replication_request_stop(void);
+void replication_stop(void);
