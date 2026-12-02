@@ -8,7 +8,8 @@ enum mpi_msg_type {
     MSG_PING        = 2,
     MSG_FORWARD     = 3,
     MSG_META_UPDATE = 4,
-    MSG_META_ACK    = 5
+    MSG_META_ACK    = 5,
+    MSG_SHUTDOWN    = 6
 };
 
 //Prepares outbox queue and pending table
