@@ -260,6 +260,76 @@ static void h_topic_create(const char *request, char *response, size_t size) {
     }
 }
 
+//Describes a topic: leader, replicas, hw and log end of each partition
+static void h_topic_describe(const char *request, char *response, size_t size){
+
+    char name[TOPIC_NAME_MAX];
+    struct topic_meta topic;
+
+    if (json_get_string(request, "topic", name, sizeof name) != 0) {
+        snprintf(response, size, "{\"status\":\"ERROR\",\"msg\":\"missing fields\"}\n");
+        return;
+    }
+
+    if (find_topic(name, &topic) == 0) {
+        snprintf(response, size, "{\"status\":\"ERROR\",\"msg\":\"topic not found\"}\n");
+        return;
+    }
+
+    int written = snprintf(response, size, "{\"status\":\"ok\",\"partitions\":[");
+
+    if (written < 0 || (size_t)written >= size) {
+        snprintf(response, size, "{\"status\":\"ERROR\",\"msg\":\"response too long\"}\n");
+        return;
+    }
+    size_t used = (size_t)written;
+
+    for (int p = 0; p < topic.partitions; p++) {
+
+        // replicas
+        char replicas[64] = "";
+        size_t rused = 0;
+
+        for (int r = 1; r < topic.replication; r++) {
+
+            if (r > 1) {
+                int w = snprintf(replicas + rused, sizeof replicas - rused, " ");
+                if (w > 0 && (size_t)w < sizeof replicas - rused) {
+                    rused += (size_t)w;
+                }
+            }
+            int w = snprintf(replicas + rused, sizeof replicas - rused, "%d", topic.parts[p].brokers[r]);
+            if (w > 0 && (size_t)w < sizeof replicas - rused) {
+                rused += (size_t)w;
+            }
+        }
+
+        if (p > 0) {
+            written = snprintf(response + used, size - used, ",");
+            if (written < 0 || (size_t)written >= size - used) {
+                snprintf(response, size, "{\"status\":\"ERROR\",\"msg\":\"response too long\"}\n");
+                return;
+            }
+            used += (size_t)written;
+        }
+
+        // hw TODO, de momento todos en 0
+        written = snprintf(response + used, size - used, "{\"partition\":%d,\"leader\":%d,\"replicas\":\"%s\",\"in_sync\":\"%s\",\"hw\":0,\"log_end\":0}", p, topic.parts[p].brokers[0], replicas, replicas);
+
+        if (written < 0 || (size_t)written >= size - used) {
+            snprintf(response, size, "{\"status\":\"ERROR\",\"msg\":\"response too long\"}\n");
+            return;
+        }
+
+        used += (size_t)written;
+    }
+
+    written = snprintf(response + used, size - used, "]}\n");
+    if (written < 0 || (size_t)written >= size - used) {
+        snprintf(response, size, "{\"status\":\"ERROR\",\"msg\":\"response too long\"}\n");
+    }
+}
+
 //reads JSON requests line by line and answers each one
 static void *handle_connection(void *arg) {
     connection_t *conn = arg;
@@ -286,6 +356,9 @@ static void *handle_connection(void *arg) {
         }
         else if(strcmp(op, "topic_create") == 0){
             h_topic_create(linea, response, sizeof response);
+        }
+        else if(strcmp(op, "topic_describe") == 0) {
+            h_topic_describe(linea, response, sizeof response); 
         }
         else{
 
