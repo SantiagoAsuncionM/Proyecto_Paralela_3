@@ -1,6 +1,7 @@
 #include "mpi_cycle.h"
 #include "net_server.h"
 #include "controller.h"
+#include "partition_table.h"
 
 #include <mpi.h>
 #include <stdio.h>
@@ -16,7 +17,7 @@ int main(int argc, char *argv[]) {
 
     MPI_Init_thread(&argc, &argv, MPI_THREAD_FUNNELED, &provided);
     if (provided < MPI_THREAD_FUNNELED) {
-        fprintf(stderr, "error: MPI_THREAD_FUNNELED no soportado\n");
+        fprintf(stderr, "ERROR: MPI_THREAD_FUNNELED no soportado\n");
         MPI_Abort(MPI_COMM_WORLD, 1);
     }
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
@@ -29,7 +30,13 @@ int main(int argc, char *argv[]) {
     snprintf(data_dir, sizeof(data_dir), "data/b%d", rank);
     init_controller(rank, size, data_dir);
 
-    if (net_server_start(port) != 0) {
+    partition_table_init(rank, data_dir);
+    if (partition_table_open_all() < 0) {
+        fprintf(stderr, "ERROR al abrir las particiones en el broker %d\n", rank);
+        MPI_Abort(MPI_COMM_WORLD, 1);
+    }
+
+    if (net_server_start(port, rank) != 0) {
         fprintf(stderr, "ERROR al iniciar el server en el proceso %d\n", rank);
         MPI_Abort(MPI_COMM_WORLD, 1);
     }
@@ -42,8 +49,11 @@ int main(int argc, char *argv[]) {
     fflush(stdout);
 
     mpi_cycle_run();
+
     net_server_stop();
+    partition_table_begin_close_all();
     net_server_wait();
+    partition_table_close_all();
 
     MPI_Barrier(MPI_COMM_WORLD);
     MPI_Finalize();

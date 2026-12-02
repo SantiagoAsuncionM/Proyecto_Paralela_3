@@ -2,7 +2,7 @@
 
 //Starts the TCP server
 //Returns 0 on success, -1 on error
-int net_server_start(unsigned short port);
+int net_server_start(unsigned short port, int rank);
 
 //Stops accepting new clients
 void net_server_stop(void);

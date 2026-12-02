@@ -7,6 +7,7 @@
 #include "net_util.h"
 #include "metadata.h"
 #include "mpi_cycle.h"
+#include "partition_table.h"
 #include <errno.h>
 #include <pthread.h>
 #include <signal.h>
@@ -27,6 +28,7 @@ static pthread_mutex_t g_closing_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int active_handlers = 0;
 static pthread_mutex_t handlers_mutex = PTHREAD_MUTEX_INITIALIZER;
 static sem_t handlers_zero;
+static int g_rank = 0;
 
 
 static int is_closing(void) {
@@ -284,37 +286,77 @@ static void h_topic_describe(const char *request, char *response, size_t size){
     }
     size_t used = (size_t)written;
 
-    for (int p = 0; p < topic.partitions; p++) {
+    for (int p = 0; p < topic.partitions; p++){
 
-        // replicas
-        char replicas[64] = "";
-        size_t rused = 0;
+          char replicas[64] = "";
+          size_t rused = 0;
+          for(int r = 1; r<topic.replication; r++){
 
-        for (int r = 1; r < topic.replication; r++) {
-
-            if (r > 1) {
-                int w = snprintf(replicas + rused, sizeof replicas - rused, " ");
-                if (w > 0 && (size_t)w < sizeof replicas - rused) {
-                    rused += (size_t)w;
-                }
-            }
-            int w = snprintf(replicas + rused, sizeof replicas - rused, "%d", topic.parts[p].brokers[r]);
-            if (w > 0 && (size_t)w < sizeof replicas - rused) {
+             if(r>1){
+               int w = snprintf(replicas + rused, sizeof replicas - rused, " ");
+               if(w > 0 && (size_t)w < sizeof replicas - rused){
+                  rused += (size_t)w;
+               }
+             }
+             int w = snprintf(replicas + rused, sizeof replicas - rused, "%d", topic.parts[p].brokers[r]);
+             if(w > 0 && (size_t)w < sizeof replicas - rused){
                 rused += (size_t)w;
-            }
+             }
+
         }
 
+    long long hw = -1;
+    long long log_end = -1;
+    char in_sync[64];
+    snprintf(in_sync, sizeof in_sync, "%s", replicas);
+
+    struct partition* part = partition_table_find(name, p);
+    if(part != NULL){
+
+        struct partition_info info;
+        partition_get_info(part, &info);
+        hw = (long long)info.high_watermark;
+        log_end = (long long)info.log_end;
+
+        //only the leader knows which replicas are in sync
+        if(topic.parts[p].brokers[0] == g_rank){
+            size_t uused = 0;
+            in_sync[0] = '\0';
+
+            for(int i = 0; i< info.replica_count; i++){
+
+               if(info.in_sync[i]){
+
+                  if(uused > 0){
+                    int w = snprintf(in_sync + uused, sizeof in_sync - uused, " ");
+                    if(w > 0 && (size_t)w < sizeof in_sync - uused){
+                       
+                        uused += (size_t)w;
+                    }
+                  }
+
+                  int w = snprintf(in_sync + uused, sizeof in_sync - uused, "%d", info.replicas[i]);
+
+                  if(w > 0 && (size_t)w < sizeof in_sync - uused){
+                    uused += (size_t)w;
+                  }
+               }
+            }
+           }
+
+        }
+
+        // comma before every partition except the first one
         if (p > 0) {
             written = snprintf(response + used, size - used, ",");
             if (written < 0 || (size_t)written >= size - used) {
-                snprintf(response, size, "{\"status\":\"ERROR\",\"msg\":\"response too long\"}\n");
+                snprintf(response, size, "{\"status\":\"error\",\"msg\":\"response too long\"}\n");
                 return;
             }
             used += (size_t)written;
         }
 
-        // hw TODO, de momento todos en 0
-        written = snprintf(response + used, size - used, "{\"partition\":%d,\"leader\":%d,\"replicas\":\"%s\",\"in_sync\":\"%s\",\"hw\":0,\"log_end\":0}", p, topic.parts[p].brokers[0], replicas, replicas);
+        written = snprintf(response + used, size - used, "{\"partition\":%d,\"leader\":%d,\"replicas\":\"%s\",\"in_sync\":\"%s\",\"hw\":%lld,\"log_end\":%lld}", p, topic.parts[p].brokers[0], replicas, in_sync, hw, log_end);
 
         if (written < 0 || (size_t)written >= size - used) {
             snprintf(response, size, "{\"status\":\"ERROR\",\"msg\":\"response too long\"}\n");
@@ -329,6 +371,67 @@ static void h_topic_describe(const char *request, char *response, size_t size){
         snprintf(response, size, "{\"status\":\"ERROR\",\"msg\":\"response too long\"}\n");
     }
 }
+
+
+//Writes one message in its partition, answers partition and offset
+static void h_produce(const char *request, char *response, size_t size){
+
+    char name[TOPIC_NAME_MAX];
+    char key[PARTITION_KEY_MAX];
+    char value[1024];
+    char acks[8] = "1";
+    struct topic_meta topic;  
+
+    if(json_get_string(request, "topic", name, sizeof name) != 0 || json_get_string(request, "value", value, sizeof value) != 0){
+
+     snprintf(response, size, "{\"status\":\"ERROR\",\"msg\":\"missing fields\"}\n");
+        return;  
+    }     
+
+    int key_len = 0;
+    if(json_get_string(request, "key", key, sizeof key) == 0){
+        key_len = strlen(key);
+    }
+
+    json_get_string(request, "acks", acks, sizeof acks);
+
+
+    if (find_topic(name, &topic) == 0) {
+        snprintf(response, size, "{\"status\":\"ERROR\",\"msg\":\"topic not found\"}\n");
+        return;
+    }
+
+    int p = -1;
+    if (json_get_int(request, "partition", &p) != 0 || p < 0 || p >= topic.partitions) {
+        p = partition_choose(key, key_len, topic.partitions);
+    }
+
+    int leader = topic.parts[p].brokers[0];
+    if (leader != g_rank) {
+        snprintf(response, size, "{\"status\":\"error\",\"msg\":\"not leader\",\"leader\":%d,\"partition\":%d}\n", leader, p);
+        return;
+    }
+
+    struct partition *part = partition_table_find(name, p);
+    if (part == NULL) {
+        snprintf(response, size, "{\"status\":\"ERROR\",\"msg\":\"partition not open\"}\n");
+        return;
+    }
+
+    uint64_t offset = 0;
+    if (partition_append(part, key, key_len, value, (uint32_t)strlen(value), -1, &offset) != PART_OK) {
+        snprintf(response, size, "{\"status\":\"ERROR\",\"msg\":\"write failed\"}\n");
+        return;
+    }
+
+    if (strcmp(acks, "all") == 0 && partition_wait_hwm(part, offset, 5000) != PART_OK) {
+        snprintf(response, size, "{\"status\":\"ERROR\",\"msg\":\"replication timeout\"}\n");
+        return;
+    }
+
+      snprintf(response, size, "{\"status\":\"ok\",\"partition\":%d,\"offset\":%llu}\n", p, (unsigned long long)offset);
+} 
+
 
 //reads JSON requests line by line and answers each one
 static void *handle_connection(void *arg) {
@@ -360,6 +463,9 @@ static void *handle_connection(void *arg) {
         else if(strcmp(op, "topic_describe") == 0) {
             h_topic_describe(linea, response, sizeof response); 
         }
+        else if (strcmp(op, "produce") == 0) {
+            h_produce(linea, response, sizeof response);
+        } 
         else{
 
             snprintf(response, sizeof response, "{\"status\":\"error\",\"msg\":\"unknown op\"}\n");
@@ -433,8 +539,10 @@ static void* accept_loop(void* arg){
 
 }
 
-int net_server_start(unsigned short port){
-   
+int net_server_start(unsigned short port, int rank){
+    
+    g_rank = rank;
+
     if(install_signal_handlers() == -1){
         return -1;
     }
