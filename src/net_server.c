@@ -196,7 +196,7 @@ static void h_topic_create(const char *request, char *response, size_t size) {
 }
 
 
-//Describes a topic: leader, replicas, hw and log end of each partition
+//Describes a topic, leader, replicas, hw and log end of each partition
 static void h_topic_describe(const char *request, char *response, size_t size){
 
     char name[TOPIC_NAME_MAX];
