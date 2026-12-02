@@ -3,6 +3,7 @@
 #include "partition.h"
 
 #include <errno.h>
+#include <stdatomic.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -103,6 +104,7 @@ int partition_open(struct partition* p, const char* dir, const char* topic, int 
     strcpy(p->topic, topic);
     p->id = id;
     p->fd = -1;
+    p->leader = -1;
 
     int written = snprintf(p->path, sizeof(p->path), "%s/%s-%d.log", dir, topic, id);
     if ((written < 0) || ((size_t) written >= sizeof(p->path))) {
@@ -150,8 +152,8 @@ void partition_close(struct partition *p) {
     pthread_mutex_destroy(&p->lock);
 }
 
-int partition_append(struct partition *p, const char *key, uint32_t key_len,
-    const char *value, uint32_t value_len, int64_t timestamp_ms, uint64_t *offset) {
+static int append_record(struct partition *p, const char *key, uint32_t key_len,
+    const char *value, uint32_t value_len, int64_t timestamp_ms, const uint64_t *expected, uint64_t *offset) {
     if ((p == NULL) || (offset == NULL) || (key_len > PARTITION_KEY_MAX)
         || (value_len > PARTITION_VALUE_MAX) || ((key_len > 0) && (key == NULL))
         || ((value_len > 0) && (value == NULL))) {
@@ -177,7 +179,7 @@ int partition_append(struct partition *p, const char *key, uint32_t key_len,
 
     int status;
     APPEND_LOCK(p);
-    status = index_reserve(p);
+    status = p->closing ? PART_ERR_CLOSED : index_reserve(p);
     if ((status == PART_OK) && (expected != NULL) && (*expected != p->next_offset)) {
         status = PART_ERR_OFFSET_GAP;
     }
@@ -334,6 +336,7 @@ int partition_set_replicas(struct partition* p, const int* brokers, int count) {
         p->replica_broker[i] = brokers[i];
         p->replica_leo[i] = 0;
         p->in_sync[i] = 1;
+        p->last_fetch_ms[i] = now_ms();
     }
     pthread_mutex_unlock(&p->lock);
     return PART_OK;
@@ -354,7 +357,11 @@ int partition_update_replica(struct partition* p, int broker, uint64_t leo) {
             if (leo > p->replica_leo[i]) {
                 p->replica_leo[i] = leo;
             }
-            p->in_sync[i] = 1;
+            p->last_fetch_ms[i] = now_ms();
+            // removed follower rejoins only after it caught up with the high watermark
+            if (!p->in_sync[i] && (p->replica_leo[i] >= p->high_watermark)) {
+                p->in_sync[i] = 1;
+            }
             recompute_hwm_locked(p);
             status = PART_OK;
             break;
@@ -405,4 +412,88 @@ void partition_begin_close(struct partition *p) {
     p->closing = 1;
     pthread_cond_broadcast(&p->hwm_cond);
     pthread_mutex_unlock(&p->lock);
+}
+
+void partition_set_leader(struct partition* p, int leader) {
+    pthread_mutex_lock(&p->lock);
+    p->leader = leader;
+    pthread_mutex_unlock(&p->lock);
+}
+
+int partition_mark_out_of_sync(struct partition* p, int broker) {
+    if (p == NULL) {
+        return PART_ERR_INVALID;
+    }
+    int status = PART_ERR_INVALID;
+
+    pthread_mutex_lock(&p->lock);
+    for (int i = 0; i < p->replica_count; i++) {
+        if (p->replica_broker[i] == broker) {
+            p->in_sync[i] = 0;
+            recompute_hwm_locked(p);
+            status = PART_OK;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&p->lock);
+    return status;
+}
+
+int partition_check_replicas(struct partition* p, int timeout_ms) {
+    if ((p == NULL) || (timeout_ms < 0)) {
+        return PART_ERR_INVALID;
+    }
+    int removed = 0;
+
+    pthread_mutex_lock(&p->lock);
+    int64_t now = now_ms();
+    for (int i = 0; i < p->replica_count; i++) {
+        if (p->in_sync[i] && (now - p->last_fetch_ms[i] > timeout_ms)) {
+            p->in_sync[i] = 0;
+            removed++;
+        }
+    }
+    if (removed > 0) {
+        recompute_hwm_locked(p);
+    }
+    pthread_mutex_unlock(&p->lock);
+    return removed;
+}
+
+void partition_get_info(struct partition *p, struct partition_info *info) {
+    pthread_mutex_lock(&p->lock);
+    info->leader = p->leader;
+    info->replica_count = p->replica_count;
+    for (int i = 0; i < p->replica_count; i++) {
+        info->replicas[i] = p->replica_broker[i];
+        info->in_sync[i] = p->in_sync[i];
+        info->replica_leo[i] = p->replica_leo[i];
+    }
+    info->high_watermark = p->high_watermark;
+    info->log_end = p->next_offset;
+    pthread_mutex_unlock(&p->lock);
+}
+
+int partition_for_key(const char* key, uint32_t key_len, int num_partitions) {
+    if ((key == NULL) || (key_len == 0) || (num_partitions < 1)) {
+        return -1;
+    }
+    uint32_t hash = 2166136261u;
+    for (uint32_t i = 0; i < key_len; i++) {
+        hash ^= (unsigned char) key[i];
+        hash *= 16777619u;
+    }
+    return (int) (hash % (uint32_t) num_partitions);
+}
+
+static atomic_uint g_round_robin = 0;
+
+int partition_choose(const char* key, uint32_t key_len, int num_partitions) {
+    if (num_partitions < 1) {
+        return -1;
+    }
+    if ((key != NULL) && (key_len > 0)) {
+        return partition_for_key(key, key_len, num_partitions);
+    }
+    return (int) (atomic_fetch_add(&g_round_robin, 1u) % (unsigned) num_partitions);
 }
