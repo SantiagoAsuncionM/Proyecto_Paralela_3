@@ -4,6 +4,7 @@
 #include "metadata.h"
 #include "mpi_cycle.h"
 #include "partition_table.h"
+#include "replication.h"
 
 #include <errno.h>
 #include <stdio.h>

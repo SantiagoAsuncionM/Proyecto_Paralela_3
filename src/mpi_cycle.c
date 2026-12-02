@@ -1,6 +1,8 @@
 #include "mpi_cycle.h"
 #include "outbox.h"
 #include "controller.h"
+#include "lifecycle.h"
+#include "replication.h"
 
 #include <errno.h>
 #include <mpi.h>
