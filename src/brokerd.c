@@ -1,5 +1,6 @@
 #include "mpi_cycle.h"
 #include "controller.h"
+#include "partition_table.h"
 
 #include <mpi.h>
 #include <stdio.h>
@@ -24,7 +25,12 @@ int main(int argc, char *argv[]) {
     mkdir("data", 0755);
     snprintf(data_dir, sizeof(data_dir), "data/b%d", rank);
     init_controller(rank, size, data_dir);
-    
+    partition_table_init(rank, data_dir);
+
+    if (partition_table_open_all() < 0) {
+        fprintf(stderr, "error al abrir las particiones en el broker %d\n", rank);
+        MPI_Abort(MPI_COMM_WORLD, 1);
+    }
     if (rank == 0) {
         printf("broker %d de %d listo (controlador)\n", rank, size);
     } else {
@@ -33,7 +39,8 @@ int main(int argc, char *argv[]) {
     fflush(stdout);
 
     mpi_cycle_run();
-
+    partition_table_begin_close_all();
+    partition_table_close_all(); 
     MPI_Barrier(MPI_COMM_WORLD);
     MPI_Finalize();
     return 0;
