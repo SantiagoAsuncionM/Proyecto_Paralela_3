@@ -30,7 +30,9 @@ static void print_lines(const char *text){
       const char *msg = strstr(text, "\"msg\":\"");
        if (msg != NULL) {
          msg += 7;                         
-         printf("Error: ");
+          if (strstr(text, "\"status\":\"ok\"") == NULL) {
+             printf("Error: ");
+         }
          for (int i = 0; msg[i] != '\0' && msg[i] != '"'; i++) {
             putchar(msg[i]);
          }
@@ -213,11 +215,39 @@ int main(int argc, char *argv[]){
         return EXIT_SUCCESS;
     }
 
+    // mbcli [-b port] shutdown
+    if (words >= 1 && strcmp(argv[first], "shutdown") == 0) {
+        if (request(DEFAULT_HOST, port, "{\"op\":\"shutdown\"}\n", response, sizeof response) < 0) {
+            fprintf(stderr, "ERROR: could not talk to the broker\n");
+            return EXIT_FAILURE;
+        }
+        print_lines(response);
+        return EXIT_SUCCESS;
+    }
+
+    // mbcli broker pause <id>   ||   mbcli broker resume <id>
+    if (words >= 3 && strcmp(argv[first], "broker") == 0 && (strcmp(argv[first + 1], "pause") == 0 || strcmp(argv[first + 1], "resume") == 0)){
+
+        int id = atoi(argv[first + 2]);
+        char json[128];
+        snprintf(json, sizeof json, "{\"op\":\"broker_%s\",\"id\":%d}\n", argv[first + 1], id);
+
+        if (request(DEFAULT_HOST, (unsigned short)(DEFAULT_PORT + id), json, response, sizeof response) < 0) {
+            fprintf(stderr, "ERROR: could not talk to broker %d\n", id);
+            return EXIT_FAILURE;
+        }
+        print_lines(response);
+        return EXIT_SUCCESS;
+    }
+
     fprintf(stderr, "Usage commands:\n");
     fprintf(stderr, " ./mbcli [-b port] topic list\n");
     fprintf(stderr, " ./mbcli [-b port] topic create <name> -p P -r R\n");
     fprintf(stderr, " ./mbcli [-b port] topic describe <name>\n");
     fprintf(stderr, " ./mbcli [-b port] produce <topic> [-k key] [--acks A\n");
+    fprintf(stderr, " ./mbcli [-b port] shutdown\n");
+    fprintf(stderr, " ./mbcli [-b port] pause\n");
+    fprintf(stderr, " ./mbcli [-b port] resume\n");
 
     return 0;    
 }

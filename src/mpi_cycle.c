@@ -236,6 +236,9 @@ static void receive_and_handle(MPI_Status *status) {
     case MSG_META_ACK:
         meta_ack();
         break;
+    case MSG_SHUTDOWN:
+        mpi_cycle_stop();
+        break;
     default:
         break;
     }

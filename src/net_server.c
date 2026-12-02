@@ -29,7 +29,23 @@ static int active_handlers = 0;
 static pthread_mutex_t handlers_mutex = PTHREAD_MUTEX_INITIALIZER;
 static sem_t handlers_zero;
 static int g_rank = 0;
+static int g_paused = 0;
+static pthread_mutex_t g_paused_mutex = PTHREAD_MUTEX_INITIALIZER;
 
+//Returns 1 if the broker is paused
+int net_server_is_paused(void) {
+    pthread_mutex_lock(&g_paused_mutex);
+    int paused = g_paused;
+    pthread_mutex_unlock(&g_paused_mutex);
+    return paused;
+}
+
+//Pauses or resumes the broker
+static void set_paused(int value) {
+    pthread_mutex_lock(&g_paused_mutex);
+    g_paused = value;
+    pthread_mutex_unlock(&g_paused_mutex);
+}
 
 static int is_closing(void) {
     pthread_mutex_lock(&g_closing_mutex);
@@ -432,6 +448,44 @@ static void h_produce(const char *request, char *response, size_t size){
       snprintf(response, size, "{\"status\":\"ok\",\"partition\":%d,\"offset\":%llu}\n", p, (unsigned long long)offset);
 } 
 
+//Asks the controller to shut down 
+static void h_shutdown(char *response, size_t size) {
+    char reply[64];
+    int len = mpi_request(CONTROLLER_RANK, MSG_FORWARD, "SHUTDOWN", 8, reply, (int)sizeof reply - 1);
+    if (len < 0) {
+        snprintf(response, size, "{\"status\":\"ERROR\",\"msg\":\"controller timeout\"}\n");
+        return;
+    }
+    reply[len] = '\0';
+
+    if (strcmp(reply, "OK") == 0) {
+        snprintf(response, size, "{\"status\":\"ok\",\"msg\":\"BYE\"}\n");
+    } else {
+        snprintf(response, size, "{\"status\":\"ERROR\",\"msg\":\"%s\"}\n", reply);
+    }
+}
+
+//Pauses this broker
+static void h_broker_pause(const char *request, char *response, size_t size) {
+    int id = -1;
+    if (json_get_int(request, "id", &id) != 0 || id != g_rank) {
+        snprintf(response, size, "{\"status\":\"ERROR\",\"msg\":\"wrong broker id\"}\n");
+        return;
+    }
+    set_paused(1);
+    snprintf(response, size, "{\"status\":\"ok\",\"msg\":\"broker %d paused\"}\n", g_rank);
+}
+
+//Resumes this broker
+static void h_broker_resume(const char *request, char *response, size_t size) {
+    int id = -1;
+    if (json_get_int(request, "id", &id) != 0 || id != g_rank) {
+        snprintf(response, size, "{\"status\":\"ERROR\",\"msg\":\"wrong broker id\"}\n");
+        return;
+    }
+    set_paused(0);
+    snprintf(response, size, "{\"status\":\"ok\",\"msg\":\"broker %d resumed\"}\n", g_rank);
+}
 
 //reads JSON requests line by line and answers each one
 static void *handle_connection(void *arg) {
@@ -440,9 +494,14 @@ static void *handle_connection(void *arg) {
     char response[4096] = {0};
     char op[32];
 
-
     while(!is_closing() && nu_read_line(conn->file_descriptor, linea, sizeof linea) >=0){
 
+
+        //if its paused, behave like a dead broker, only resume is answered
+        if (json_get_string(linea, "op", op, sizeof op) == 0 && net_server_is_paused() && strcmp(op, "broker_resume") != 0) {
+            break;
+        }
+  
         if(json_get_string(linea, "op", op, sizeof op) != 0){
           
          snprintf(response, sizeof response, "{\"status\":\"error\",\"msg\":\"invalid json\"}\n");    
@@ -453,9 +512,8 @@ static void *handle_connection(void *arg) {
                snprintf(response, sizeof response, "{\"status\":\"ok\",\"msg\":\"received\"}\n");
         }
         else if(strcmp(op, "topic_list") == 0){
-              
-             topic_list(response, sizeof response);
 
+            topic_list(response, sizeof response);
         }
         else if(strcmp(op, "topic_create") == 0){
             h_topic_create(linea, response, sizeof response);
@@ -466,6 +524,15 @@ static void *handle_connection(void *arg) {
         else if (strcmp(op, "produce") == 0) {
             h_produce(linea, response, sizeof response);
         } 
+        else if (strcmp(op, "shutdown") == 0) {
+          h_shutdown(response, sizeof response);
+        }
+        else if (strcmp(op, "broker_pause") == 0) {
+            h_broker_pause(linea, response, sizeof response);
+        }
+        else if (strcmp(op, "broker_resume") == 0) {
+            h_broker_resume(linea, response, sizeof response);
+        }
         else{
 
             snprintf(response, sizeof response, "{\"status\":\"error\",\"msg\":\"unknown op\"}\n");

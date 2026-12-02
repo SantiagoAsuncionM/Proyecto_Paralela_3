@@ -159,11 +159,12 @@ enum request_type {
     REQUEST_UNKNOWN,
     REQUEST_CREATE,
     REQUEST_LIST,
-    REQUEST_DESCRIBE
+    REQUEST_DESCRIBE,
+    REQUEST_SHUTDOWN
 };
 
-static enum request_type get_request_type(const char *second) {
-    if (second != NULL) {
+static enum request_type get_request_type(const char *first, const char *second) {
+    if ((first != NULL) && (strcmp(first, "TOPIC") == 0) && (second != NULL)) {
         if (strcmp(second, "CREATE") == 0) {
             return REQUEST_CREATE;
         }
@@ -173,6 +174,9 @@ static enum request_type get_request_type(const char *second) {
         if (strcmp(second, "DESCRIBE") == 0) {
             return REQUEST_DESCRIBE;
         }
+    }
+    if ((first != NULL) && (strcmp(first, "SHUTDOWN") == 0)){
+        return REQUEST_SHUTDOWN;
     }
     return REQUEST_UNKNOWN;
 }
@@ -192,10 +196,10 @@ void handle_request(int source, int req_id, const char *line, int len) {
     memcpy(copy, line, len);
     copy[len] = '\0';
 
-    strtok_r(copy, " \n", &save);
+    char *first  = strtok_r(copy, " \n", &save);
     char *second = strtok_r(NULL, " \n", &save);
 
-    switch (get_request_type(second)) {
+    switch (get_request_type(first,second)) {
         case REQUEST_CREATE:
             name = strtok_r(NULL, " \n", &save);
             partitions = strtok_r(NULL, " \n", &save);
@@ -217,6 +221,12 @@ void handle_request(int source, int req_id, const char *line, int len) {
             } else {
                 reply_topic_description(name, reply, sizeof(reply));
                 send_reply(source, req_id, reply);
+            }
+            break;
+        case REQUEST_SHUTDOWN:
+            send_reply(source, req_id, "OK");
+            for (int r = 0; r < g_brokers_count; r++) {
+                mpi_cycle_send(r, MSG_SHUTDOWN, 0, NULL, 0);
             }
             break;
         default:
