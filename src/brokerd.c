@@ -1,6 +1,7 @@
 #include "mpi_cycle.h"
 #include "controller.h"
 #include "partition_table.h"
+#include "replication.h"
 
 #include <mpi.h>
 #include <stdio.h>
@@ -31,6 +32,8 @@ int main(int argc, char *argv[]) {
         fprintf(stderr, "error al abrir las particiones en el broker %d\n", rank);
         MPI_Abort(MPI_COMM_WORLD, 1);
     }
+    replication_init(rank);
+    replication_start();
     if (rank == 0) {
         printf("broker %d de %d listo (controlador)\n", rank, size);
     } else {
@@ -39,7 +42,9 @@ int main(int argc, char *argv[]) {
     fflush(stdout);
 
     mpi_cycle_run();
+    replication_stop();
     partition_table_begin_close_all();
+    replication_request_stop();
     partition_table_close_all(); 
     MPI_Barrier(MPI_COMM_WORLD);
     MPI_Finalize();

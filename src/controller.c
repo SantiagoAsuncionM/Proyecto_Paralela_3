@@ -92,6 +92,7 @@ static void create_topic(int source, int req_id, const char *name, int partition
         return;
     }
     partition_table_open_topic(&topic);
+    replication_start_topic(&topic);
     g_topics_count++;
     if (save_topics(g_path_meta) != 0) {
         fprintf(stderr, "error: no se pudo guardar  %s\n", g_path_meta);
@@ -239,6 +240,7 @@ void meta_update(int source, const char *line, int len) {
             fprintf(stderr, "error: no se pudo guardar %s\n", g_path_meta);
         }
         partition_table_open_topic(&topic);
+        replication_start_topic(&topic);
     }
 
     mpi_cycle_send(source, MSG_META_ACK, 0, NULL, 0);
