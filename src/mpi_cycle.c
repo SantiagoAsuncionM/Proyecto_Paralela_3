@@ -236,6 +236,9 @@ static void receive_and_handle(MPI_Status *status) {
     case MSG_META_ACK:
         meta_ack();
         break;
+    case MSG_FETCH:
+        replication_handle_fetch(status->MPI_SOURCE, header.req_id, body, header.len);
+        break;
     default:
         break;
     }
