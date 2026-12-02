@@ -2,6 +2,7 @@
 #include "controller.h"
 #include "partition_table.h"
 #include "replication.h"
+#include "lifecycle.h"
 
 #include <mpi.h>
 #include <stdio.h>
@@ -40,10 +41,10 @@ int main(int argc, char *argv[]) {
         printf("broker %d de %d listo\n", rank, size);
     }
     fflush(stdout);
-
+    lifecycle_init(rank, size);
     mpi_cycle_run();
-    replication_stop();
     partition_table_begin_close_all();
+    replication_stop();
     replication_request_stop();
     partition_table_close_all(); 
     MPI_Barrier(MPI_COMM_WORLD);
