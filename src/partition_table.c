@@ -92,6 +92,20 @@ int partition_table_open_all(void) {
     return held;
 }
 
+int partition_table_check_replicas(int timeout_ms) {
+    int removed = 0;
+
+    pthread_mutex_lock(&g_table_lock);
+    for (int i = 0; i < g_count; i++) {
+        int n = partition_check_replicas(&g_parts[i], timeout_ms); //0 if not a leader
+        if (n > 0) {
+            removed += n;
+        }
+    }
+    pthread_mutex_unlock(&g_table_lock);
+    return removed;
+}
+
 void partition_table_begin_close_all(void) {
     pthread_mutex_lock(&g_table_lock);
     for (int i = 0; i < g_count; i++) {
