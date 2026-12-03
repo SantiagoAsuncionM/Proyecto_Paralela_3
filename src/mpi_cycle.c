@@ -244,6 +244,9 @@ static void receive_and_handle(MPI_Status *status) {
     case MSG_FETCH:
         replication_handle_fetch(status->MPI_SOURCE, header.req_id, body, header.len);
         break;
+    case MSG_DESCRIBE:
+        replication_handle_describe(status->MPI_SOURCE, header.req_id, body, header.len);
+        break;
     case MSG_PAUSE:
     case MSG_RESUME:
     case MSG_SHUTDOWN:

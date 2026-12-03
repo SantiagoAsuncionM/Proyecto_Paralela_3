@@ -9,6 +9,8 @@
 #include "mpi_cycle.h"
 #include "groups.h"
 #include "partition_table.h"
+#include <stdarg.h>
+#include "replication.h"
 #include "lifecycle.h"
 #include <errno.h>
 #include <pthread.h>
@@ -252,114 +254,185 @@ static void h_topic_create(const char *request, char *response, size_t size) {
     }
 }
 
-
-//Describes a topic, leader, replicas, hw and log end of each partition
-static void h_topic_describe(const char *request, char *response, size_t size){
-
+static int append_fmt(char *buf, size_t size, size_t *used, const char *fmt, ...) {
+    va_list args;
+ 
+    va_start(args, fmt);
+    int n = vsnprintf(buf + *used, size - *used, fmt, args);
+    va_end(args);
+    if ((n < 0) || ((size_t) n >= size - *used)) {
+        return -1;
+    }
+    *used += (size_t) n;
+    return 0;
+}
+ 
+//Describes a topic. The state of each partition (in-sync replicas, high watermark,
+//log end) comes from its LEADER: this broker asks it, or reads it if it leads.
+static void h_topic_describe(const char *request, char *response, size_t size) {
     char name[TOPIC_NAME_MAX];
     struct topic_meta topic;
-
+ 
     if (json_get_string(request, "topic", name, sizeof name) != 0) {
         snprintf(response, size, "{\"status\":\"ERROR\",\"msg\":\"missing fields\"}\n");
         return;
     }
-
     if (find_topic(name, &topic) == 0) {
         snprintf(response, size, "{\"status\":\"ERROR\",\"msg\":\"topic not found\"}\n");
         return;
     }
-
-    int written = snprintf(response, size, "{\"status\":\"ok\",\"partitions\":[");
-
-    if (written < 0 || (size_t)written >= size) {
-        snprintf(response, size, "{\"status\":\"ERROR\",\"msg\":\"response too long\"}\n");
-        return;
-    }
-    size_t used = (size_t)written;
-
-    for (int p = 0; p < topic.partitions; p++){
-
-        // replicas: every broker after the leader, separated by spaces
+ 
+    size_t used = 0;
+    int ok = (append_fmt(response, size, &used, "{\"status\":\"ok\",\"partitions\":[") == 0);
+    unsigned long long unreachable = 0; //leaders that did not answer: do not wait for them again
+ 
+    for (int p = 0; ok && (p < topic.partitions); p++) {
+        int leader = topic.parts[p].brokers[0];
+        struct partition_info info;
+        int have = 0;
+ 
+        if ((leader >= 64) || (((unreachable >> leader) & 1ULL) == 0)) {
+            have = (replication_describe(leader, name, p, &info) == PART_OK);
+            if (!have && (leader < 64)) {
+                unreachable |= 1ULL << leader;
+            }
+        }
+ 
         char replicas[64] = "";
-        size_t rused = 0;
-        for(int r = 1; r<topic.replication; r++){
-
-            if(r>1){
-                int w = snprintf(replicas + rused, sizeof replicas - rused, " ");
-                if(w > 0 && (size_t)w < sizeof replicas - rused){
-                    rused += (size_t)w;
-                }
-            }
-            int w = snprintf(replicas + rused, sizeof replicas - rused, "%d", topic.parts[p].brokers[r]);
-            if(w > 0 && (size_t)w < sizeof replicas - rused){
-                rused += (size_t)w;
-            }
+        char in_sync[64] = "";
+        size_t replicas_used = 0;
+        size_t in_sync_used = 0;
+        for (int r = 1; r < topic.replication; r++) {
+            append_fmt(replicas, sizeof replicas, &replicas_used,
+                       (replicas_used > 0) ? " %d" : "%d", topic.parts[p].brokers[r]);
         }
-
-        long long hw = -1;
-        long long log_end = -1;
-        char in_sync[64];
-        snprintf(in_sync, sizeof in_sync, "%s", replicas);
-
-        struct partition* part = partition_table_find(name, p);
-        if(part != NULL){
-
-            struct partition_info info;
-            partition_get_info(part, &info);
-            hw = (long long)info.high_watermark;
-            log_end = (long long)info.log_end;
-
-            //only the leader knows which replicas are in sync
-            if(topic.parts[p].brokers[0] == g_rank){
-                size_t uused = 0;
-                in_sync[0] = '\0';
-
-                for(int i = 0; i< info.replica_count; i++){
-
-                    if(info.in_sync[i]){
-
-                        if(uused > 0){
-                            int w = snprintf(in_sync + uused, sizeof in_sync - uused, " ");
-                            if(w > 0 && (size_t)w < sizeof in_sync - uused){
-                                uused += (size_t)w;
-                            }
-                        }
-
-                        int w = snprintf(in_sync + uused, sizeof in_sync - uused, "%d", info.replicas[i]);
-
-                        if(w > 0 && (size_t)w < sizeof in_sync - uused){
-                            uused += (size_t)w;
-                        }
-                    }
-                }
+        for (int i = 0; have && (i < info.replica_count); i++) {
+            if (info.in_sync[i]) {
+                append_fmt(in_sync, sizeof in_sync, &in_sync_used,
+                           (in_sync_used > 0) ? " %d" : "%d", info.replicas[i]);
             }
         }
-
-        // comma before every partition except the first one
-        if (p > 0) {
-            written = snprintf(response + used, size - used, ",");
-            if (written < 0 || (size_t)written >= size - used) {
-                snprintf(response, size, "{\"status\":\"error\",\"msg\":\"response too long\"}\n");
-                return;
-            }
-            used += (size_t)written;
-        }
-
-        written = snprintf(response + used, size - used, "{\"partition\":%d,\"leader\":%d,\"replicas\":\"%s\",\"in_sync\":\"%s\",\"hw\":%lld,\"log_end\":%lld}", p, topic.parts[p].brokers[0], replicas, in_sync, hw, log_end);
-
-        if (written < 0 || (size_t)written >= size - used) {
-            snprintf(response, size, "{\"status\":\"ERROR\",\"msg\":\"response too long\"}\n");
-            return;
-        }
-
-        used += (size_t)written;
+ 
+        ok = (append_fmt(response, size, &used,
+                         "%s{\"partition\":%d,\"leader\":%d,\"replicas\":\"%s\","
+                         "\"in_sync\":\"%s\",\"hw\":%lld,\"log_end\":%lld,\"available\":%s}",
+                         (p > 0) ? "," : "", p, leader, replicas, in_sync,
+                         have ? (long long) info.high_watermark : -1LL,
+                         have ? (long long) info.log_end : -1LL,
+                         have ? "true" : "false") == 0);
     }
-
-    written = snprintf(response + used, size - used, "]}\n");
-    if (written < 0 || (size_t)written >= size - used) {
+    if (!ok || (append_fmt(response, size, &used, "]}\n") != 0)) {
         snprintf(response, size, "{\"status\":\"ERROR\",\"msg\":\"response too long\"}\n");
     }
 }
+
+// //Describes a topic, leader, replicas, hw and log end of each partition
+// static void h_topic_describe(const char *request, char *response, size_t size){
+
+//     char name[TOPIC_NAME_MAX];
+//     struct topic_meta topic;
+
+//     if (json_get_string(request, "topic", name, sizeof name) != 0) {
+//         snprintf(response, size, "{\"status\":\"ERROR\",\"msg\":\"missing fields\"}\n");
+//         return;
+//     }
+
+//     if (find_topic(name, &topic) == 0) {
+//         snprintf(response, size, "{\"status\":\"ERROR\",\"msg\":\"topic not found\"}\n");
+//         return;
+//     }
+
+//     int written = snprintf(response, size, "{\"status\":\"ok\",\"partitions\":[");
+
+//     if (written < 0 || (size_t)written >= size) {
+//         snprintf(response, size, "{\"status\":\"ERROR\",\"msg\":\"response too long\"}\n");
+//         return;
+//     }
+//     size_t used = (size_t)written;
+
+//     for (int p = 0; p < topic.partitions; p++){
+
+//         // replicas: every broker after the leader, separated by spaces
+//         char replicas[64] = "";
+//         size_t rused = 0;
+//         for(int r = 1; r<topic.replication; r++){
+
+//             if(r>1){
+//                 int w = snprintf(replicas + rused, sizeof replicas - rused, " ");
+//                 if(w > 0 && (size_t)w < sizeof replicas - rused){
+//                     rused += (size_t)w;
+//                 }
+//             }
+//             int w = snprintf(replicas + rused, sizeof replicas - rused, "%d", topic.parts[p].brokers[r]);
+//             if(w > 0 && (size_t)w < sizeof replicas - rused){
+//                 rused += (size_t)w;
+//             }
+//         }
+
+//         long long hw = -1;
+//         long long log_end = -1;
+//         char in_sync[64];
+//         snprintf(in_sync, sizeof in_sync, "%s", replicas);
+
+//         struct partition* part = partition_table_find(name, p);
+//         if(part != NULL){
+
+//             struct partition_info info;
+//             partition_get_info(part, &info);
+//             hw = (long long)info.high_watermark;
+//             log_end = (long long)info.log_end;
+
+//             //only the leader knows which replicas are in sync
+//             if(topic.parts[p].brokers[0] == g_rank){
+//                 size_t uused = 0;
+//                 in_sync[0] = '\0';
+
+//                 for(int i = 0; i< info.replica_count; i++){
+
+//                     if(info.in_sync[i]){
+
+//                         if(uused > 0){
+//                             int w = snprintf(in_sync + uused, sizeof in_sync - uused, " ");
+//                             if(w > 0 && (size_t)w < sizeof in_sync - uused){
+//                                 uused += (size_t)w;
+//                             }
+//                         }
+
+//                         int w = snprintf(in_sync + uused, sizeof in_sync - uused, "%d", info.replicas[i]);
+
+//                         if(w > 0 && (size_t)w < sizeof in_sync - uused){
+//                             uused += (size_t)w;
+//                         }
+//                     }
+//                 }
+//             }
+//         }
+
+//         // comma before every partition except the first one
+//         if (p > 0) {
+//             written = snprintf(response + used, size - used, ",");
+//             if (written < 0 || (size_t)written >= size - used) {
+//                 snprintf(response, size, "{\"status\":\"error\",\"msg\":\"response too long\"}\n");
+//                 return;
+//             }
+//             used += (size_t)written;
+//         }
+
+//         written = snprintf(response + used, size - used, "{\"partition\":%d,\"leader\":%d,\"replicas\":\"%s\",\"in_sync\":\"%s\",\"hw\":%lld,\"log_end\":%lld}", p, topic.parts[p].brokers[0], replicas, in_sync, hw, log_end);
+
+//         if (written < 0 || (size_t)written >= size - used) {
+//             snprintf(response, size, "{\"status\":\"ERROR\",\"msg\":\"response too long\"}\n");
+//             return;
+//         }
+
+//         used += (size_t)written;
+//     }
+
+//     written = snprintf(response + used, size - used, "]}\n");
+//     if (written < 0 || (size_t)written >= size - used) {
+//         snprintf(response, size, "{\"status\":\"ERROR\",\"msg\":\"response too long\"}\n");
+//     }
+// }
 
 
 //Writes one message in its partition, answers partition and offset
