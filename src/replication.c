@@ -31,6 +31,7 @@ struct fetch_header {
     int32_t status;
     int32_t count;
     uint64_t leader_hw;
+    uint64_t leader_start;
 };
 
 struct fetch_record {
@@ -77,7 +78,7 @@ static char g_out[MPI_BODY_MAX];
 static struct partition_message g_msgs[FETCH_MAX_MSGS];
 
 void replication_handle_fetch(int source, int req_id, const char* body, int len) {
-    struct fetch_header header = { PART_ERR_INVALID, 0, 0 };
+    struct fetch_header header = { PART_ERR_INVALID, 0, 0, 0 };
     struct fetch_request request;
     struct partition* part = NULL;
 
@@ -94,6 +95,7 @@ void replication_handle_fetch(int source, int req_id, const char* body, int len)
             - FETCH_MAX_MSGS * sizeof(struct fetch_record);
         header.status = partition_fetch(part, source, request.from_offset, FETCH_MAX_MSGS,
         g_data, data_capacity, g_msgs, &count, &hw);
+        header.leader_start = partition_log_start(part);
     }
 
     size_t used = sizeof(header);
@@ -126,6 +128,10 @@ static int apply_reply(struct partition* part, const char* reply, int len) {
         return PART_ERR_INVALID;
     }
     memcpy(&header, reply, sizeof(header));
+    if (header.status == PART_ERR_OFFSET_DELETED) {
+        int status = partition_follower_reset(part, header.leader_start);
+        return (status == PART_OK) ? 0 : status;   // retries from the new start
+    }
     if (header.status != PART_OK) {
         return header.status;
     }

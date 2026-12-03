@@ -249,23 +249,80 @@ static int json_get_int(const char* json, const char* key, int* out){
     
 
 }
+static int json_get_u64(const char *json, const char *key, uint64_t *out) {
+    if ((json == NULL) || (key == NULL) || (out == NULL)) {
+        return -1;
+    }
 
+    char pattern[80];
+    int written = snprintf(pattern, sizeof pattern, "\"%s\"", key);
+    if ((written < 0) || ((size_t) written >= sizeof pattern)) {
+        return -1;
+    }
+
+    const char *p = strstr(json, pattern);
+    if (p == NULL) {
+        return -1;
+    }
+
+    p += strlen(pattern);
+    while (*p == ' ') {
+        p++;
+    }
+    if (*p != ':') {
+        return -1;
+    }
+
+    p++;
+    while (*p == ' ') {
+        p++;
+    }
+    if (*p == '-') {
+        return -1;
+    }
+
+    char *end = NULL;
+    errno = 0;
+    unsigned long long value = strtoull(p, &end, 10);
+    if ((errno != 0) || (end == p)) {
+        return -1;
+    }
+
+    *out = (uint64_t) value;
+    return 0;
+}
 //Asks the controller to create a topic, answers the client in JSON
 static void h_topic_create(const char *request, char *response, size_t size) {
     char name[TOPIC_NAME_MAX];
     int partitions = 0;
     int replication = 0;
+    uint64_t retention_bytes = 0;
 
-    if (json_get_string(request, "topic", name, sizeof name) != 0 || json_get_int(request, "partitions", &partitions) != 0 || json_get_int(request, "replication", &replication) != 0) {
+    if ((json_get_string(request, "topic", name, sizeof name) != 0)
+        || (json_get_int(request, "partitions", &partitions) != 0)
+        || (json_get_int(request, "replication", &replication) != 0)) {
         snprintf(response, size, "{\"status\":\"error\",\"msg\":\"missing fields\"}\n");
         return;
     }
 
+    if (strstr(request, "\"retention_bytes\"") != NULL) {
+        if (json_get_u64(request, "retention_bytes", &retention_bytes) != 0) {
+            snprintf(response, size, "{\"status\":\"error\",\"msg\":\"invalid retention_bytes\"}\n");
+            return;
+        }
+    }
+
     char line[256];
-    snprintf(line, sizeof line, "TOPIC CREATE %s %d %d", name, partitions, replication);
+    int nwritten = snprintf(line, sizeof line, "TOPIC CREATE %s %d %d %llu",
+        name, partitions, replication, (unsigned long long) retention_bytes);
+    if ((nwritten < 0) || ((size_t) nwritten >= sizeof line)) {
+        snprintf(response, size, "{\"status\":\"error\",\"msg\":\"request too large\"}\n");
+        return;
+    }
 
     char reply[256];
-    int len = mpi_request(CONTROLLER_RANK, MSG_FORWARD, line, (int)strlen(line), reply, (int)sizeof reply - 1);
+    int len = mpi_request(CONTROLLER_RANK, MSG_FORWARD, line, (int) strlen(line),
+        reply, (int) sizeof reply - 1);
 
     if (len < 0) {
         snprintf(response, size, "{\"status\":\"error\",\"msg\":\"controller timeout\"}\n");
