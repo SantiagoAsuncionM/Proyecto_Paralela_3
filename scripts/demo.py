@@ -332,7 +332,7 @@ def main():
     step_topic()
     step_cajas()
     step_hot()
-    step_consume()
+    # step_consume()
     step_pause()
     if not args.no_restart:
         step_restart()
