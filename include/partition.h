@@ -3,10 +3,15 @@
 #include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <dirent.h>
+#include <inttypes.h>
 
 #define PARTITION_KEY_MAX 1024
 #define PARTITION_VALUE_MAX 65536
 #define PARTITION_PATH_MAX 512
+
+#define PARTITION_PATH_MAX 256
+#define PARTITION_SEGMENT_DEFAULT_BYTES ((uint64_t) 64 * 1024 * 1024)
 
 enum partition_status {
     PART_OK = 0,
@@ -17,7 +22,8 @@ enum partition_status {
     PART_ERR_NO_MEMORY = -5,
     PART_ERR_TIMEOUT = -6,
     PART_ERR_CLOSED = -7 ,
-    PART_ERR_OFFSET_GAP = -8
+    PART_ERR_OFFSET_GAP = -8,
+    PART_ERR_OFFSET_DELETED = -9,
 
 };
 
@@ -32,6 +38,7 @@ struct partition_message {
 };
 
 struct partition_info {
+    uint64_t log_start;
     int leader;
     int replica_count;
     int replicas[MAX_REPLICAS];
@@ -41,18 +48,28 @@ struct partition_info {
     uint64_t log_end;
 };
 
+struct segment {
+    uint64_t base_offset;
+    uint64_t count;
+    uint64_t size;
+    int fd;
+    uint64_t *index;
+    size_t index_capacity;
+};
+
 struct partition {
     char topic[TOPIC_NAME_MAX];
     int id;
-    char path[PARTITION_PATH_MAX];
 
     //protected by lock
     pthread_mutex_t lock;
-    int fd;
-    uint64_t file_size;
     uint64_t next_offset;
-    uint64_t* index;
-    size_t index_capacity;
+    char dir[PARTITION_PATH_MAX];
+    struct segment* segments;
+    int segment_count;
+    int segment_capacity;
+    uint64_t retention_bytes;
+    uint64_t segment_bytes;
 
     uint64_t high_watermark;
     pthread_cond_t hwm_cond;
@@ -99,3 +116,7 @@ int partition_for_key(const char *key, uint32_t key_len, int num_partitions);
  
 int partition_choose(const char *key, uint32_t key_len, int num_partitions);
 void partition_begin_close(struct partition *p);
+
+int partition_set_retention(struct partition *p, uint64_t retention_bytes);
+uint64_t partition_log_start(struct partition *p);
+int partition_follower_reset(struct partition *p, uint64_t start_offset);
