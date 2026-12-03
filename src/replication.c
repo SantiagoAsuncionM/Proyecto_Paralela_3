@@ -31,6 +31,7 @@ struct fetch_header {
     int32_t status;
     int32_t count;
     uint64_t leader_hw;
+    uint64_t leader_start;
 };
 
 struct fetch_record {
@@ -77,7 +78,7 @@ static char g_out[MPI_BODY_MAX];
 static struct partition_message g_msgs[FETCH_MAX_MSGS];
 
 void replication_handle_fetch(int source, int req_id, const char* body, int len) {
-    struct fetch_header header = { PART_ERR_INVALID, 0, 0 };
+    struct fetch_header header = { PART_ERR_INVALID, 0, 0, 0 };
     struct fetch_request request;
     struct partition* part = NULL;
 
@@ -94,6 +95,7 @@ void replication_handle_fetch(int source, int req_id, const char* body, int len)
             - FETCH_MAX_MSGS * sizeof(struct fetch_record);
         header.status = partition_fetch(part, source, request.from_offset, FETCH_MAX_MSGS,
         g_data, data_capacity, g_msgs, &count, &hw);
+        header.leader_start = partition_log_start(part);
     }
 
     size_t used = sizeof(header);
@@ -126,6 +128,10 @@ static int apply_reply(struct partition* part, const char* reply, int len) {
         return PART_ERR_INVALID;
     }
     memcpy(&header, reply, sizeof(header));
+    if (header.status == PART_ERR_OFFSET_DELETED) {
+        int status = partition_follower_reset(part, header.leader_start);
+        return (status == PART_OK) ? 0 : status;   // retries from the new start
+    }
     if (header.status != PART_OK) {
         return header.status;
     }
@@ -243,6 +249,64 @@ static void* monitor_main(void* arg) {
         partition_table_check_replicas(REPLICA_TIMEOUT_MS);
     }
     return NULL;
+}
+
+struct describe_request {
+    char topic[TOPIC_NAME_MAX];
+    int32_t partition;
+};
+
+struct describe_reply {
+    int32_t status;
+    int32_t reserved;
+    struct partition_info info;
+};
+
+void replication_handle_describe(int source, int req_id, const char *body, int len) {
+    struct describe_reply reply;
+    struct describe_request request;
+
+    memset(&reply, 0, sizeof(reply));
+    reply.status = PART_ERR_INVALID;
+    if (len == (int) sizeof(request)) {
+        memcpy(&request, body, sizeof(request));
+        request.topic[TOPIC_NAME_MAX - 1] = '\0';
+        struct partition *part = partition_table_find(request.topic, request.partition);
+        if (part != NULL) {
+            partition_get_info(part, &reply.info);
+            reply.status = PART_OK;
+        }
+    }
+    mpi_cycle_send(source, MSG_REPLY, req_id, &reply, (int) sizeof(reply));
+}
+
+int replication_describe(int leader, const char *topic, int partition,
+                         struct partition_info *info) {
+    if (leader == g_rank) { //this broker is the leader
+        struct partition *part = partition_table_find(topic, partition);
+        if (part == NULL) {
+            return PART_ERR_INVALID;
+        }
+        partition_get_info(part, info);
+        return PART_OK;
+    }
+
+    struct describe_request request;
+    struct describe_reply reply;
+    memset(&request, 0, sizeof(request));
+    snprintf(request.topic, sizeof(request.topic), "%s", topic);
+    request.partition = partition;
+
+    int n = mpi_request(leader, MSG_DESCRIBE, &request, (int) sizeof(request),
+                        &reply, (int) sizeof(reply));
+    if (n != (int) sizeof(reply)) {
+        return PART_ERR_TIMEOUT;
+    }
+    if (reply.status != PART_OK) {
+        return reply.status;
+    }
+    *info = reply.info;
+    return PART_OK;
 }
 
 void replication_init(int rank) {

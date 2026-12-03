@@ -31,7 +31,10 @@ bin/mbbench: src/mbbench.c src/net_util.c
 	mkdir -p bin
 	$(CC) $(CFLAGS) -o $@ $^
 
-test: bin/test_outbox bin/test_metadata bin/test_ping bin/test_controller
+integration: bin/brokerd
+	MB_BROKERD=./bin/brokerd python3 tests/integration_test.py
+
+test: bin/test_outbox bin/test_metadata bin/test_ping bin/test_controller integration
 	./bin/test_outbox
 	./bin/test_metadata
 	mpirun -np 3 ./bin/test_ping

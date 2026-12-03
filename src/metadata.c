@@ -5,6 +5,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
+#include <inttypes.h>
 
 static struct topic_meta g_topics[MAX_TOPICS]; //Global topics vector
 static int  g_count = 0; //Topics count
@@ -94,10 +96,16 @@ int topic_to_text(const struct topic_meta *topic, char *line, int max) {
             used_space += written;
         }
     }
+    int written = snprintf(line + used_space, max - used_space, " %" PRIu64, topic->retention_bytes);
+    if ((written < 0) || (written >= (max - used_space))) {
+        return -1;
+    }
+    used_space += written;
     return used_space;
 }
 
 int text_to_topic(const char *line, struct topic_meta *topic) {
+    topic->retention_bytes = 0;
     char copy[META_LINE_MAX];
     char *save = NULL;
 
@@ -143,6 +151,16 @@ int text_to_topic(const char *line, struct topic_meta *topic) {
             }
             topic->parts[p].brokers[r] = broker;
         }
+    }
+    word = strtok_r(NULL, " \n", &save);
+    if (word != NULL) {
+        char* end = NULL;
+        errno = 0;
+        unsigned long long val = strtoull(word, &end, 10);
+        if ((errno != 0) || (end == word) || (*end != '\0')) {
+            return -1;
+        }
+        topic->retention_bytes = (uint64_t) val;
     }
     return 0;
 }

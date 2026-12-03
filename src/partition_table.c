@@ -59,13 +59,14 @@ int partition_table_open_topic(const struct topic_meta *topic) {
                 continue;
             }
             held++;
-            if (partition_table_find(topic->name, p) != NULL) {
-                break; //already open: keep its state
-            }
-            struct partition *part = partition_table_open(topic->name, p);
+            struct partition *part = partition_table_find(topic->name, p);
             if (part == NULL) {
-                return -1;
+                part = partition_table_open(topic->name, p);
+                if (part == NULL) {
+                    return -1;
+                }
             }
+            partition_set_retention(part, topic->retention_bytes);
             partition_set_leader(part, topic->parts[p].brokers[0]);
             if (topic->parts[p].brokers[0] == g_rank) { //leader: track followers
                 partition_set_replicas(part, &topic->parts[p].brokers[1],
