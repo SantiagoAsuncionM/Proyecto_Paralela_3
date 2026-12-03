@@ -14,6 +14,6 @@ int partition_table_open_all(void);
 struct partition *partition_table_open(const char *topic, int id);
 
 struct partition *partition_table_find(const char *topic, int id);
-
+int partition_table_check_replicas(int timeout_ms);
 void partition_table_begin_close_all(void);
 void partition_table_close_all(void);

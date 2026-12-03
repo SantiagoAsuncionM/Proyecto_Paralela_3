@@ -9,7 +9,10 @@ enum mpi_msg_type {
     MSG_FORWARD     = 3,
     MSG_META_UPDATE = 4,
     MSG_META_ACK    = 5,
-    MSG_SHUTDOWN    = 6
+    MSG_SHUTDOWN    = 6,
+    MSG_FETCH = 7,
+    MSG_PAUSE = 8, 
+    MSG_RESUME = 9,
 };
 
 //Prepares outbox queue and pending table

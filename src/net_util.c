@@ -8,10 +8,9 @@
 #include <arpa/inet.h>
 #include <unistd.h>
 #include <string.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <errno.h>
-
-
 
 int nu_listen(unsigned short port, int backlog)
 {
@@ -120,3 +119,84 @@ int nu_connect(const char *host, unsigned short port){
     return fd;
 }
 
+int json_get_string(const char *json, const char *key, char *out, size_t max){
+
+    char pattern[80];
+    snprintf(pattern, sizeof pattern, "\"%s\"", key);
+    const char* p = strstr(json, pattern);
+   
+    if(p == NULL){
+        return -1;
+    }
+    p += strlen(pattern);
+
+    while(*p ==' ' ){
+        p++;
+    }
+
+    if(*p != ':'){
+        return -1;
+    }    
+
+    p++;
+    while (*p == ' ') {     
+        p++;
+    }
+    if (*p != '"') {        
+        return -1;
+    }
+    p++;                    
+    size_t i = 0;
+    while(*p != '"' && *p != '\0'){
+        if(*p == '\\'){
+            p++;
+            if(*p == '\0'){
+                return -1;
+            }
+        }
+        if(i < max-1){
+            out[i++] = *p;
+        }
+      p++;
+    }
+ 
+     if(*p != '"'){
+        return -1;
+     }
+     out[i] = '\0';
+     return 0;
+}
+
+int json_get_int(const char* json, const char* key, int* out){
+
+    char pattern[80];
+    snprintf(pattern, sizeof pattern, "\"%s\"", key);
+    const char* p = strstr(json, pattern);
+   
+    if(p == NULL){
+        return -1;
+    }
+    p += strlen(pattern);
+
+    while(*p ==' ' ){
+        p++;
+    }
+ 
+    if(*p != ':'){
+        return -1;
+    }    
+
+    p++;
+    while (*p == ' ') {     
+        p++;
+    }
+    char *end = NULL;
+    long value = strtol(p, &end, 10);
+
+    if (end == p) {     // no number was found
+        return -1;
+    }
+
+    *out = (int)value;
+    return 0;
+}
