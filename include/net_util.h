@@ -21,4 +21,10 @@ ssize_t nu_read_line(int fd, char *buf, size_t cap);
 //Connects to a broker, returns the socket or -1 
 int nu_connect(const char *host, unsigned short port);
 
+//Gets the value of a key from a json line, returns 0 if found
+int json_get_string(const char *json, const char *key, char *out, size_t max);
+
+//Gets an int value of a key from a JSON line, returns 0 if found
+int json_get_int(const char *json, const char *key, int *out);
+
 #endif //MINI_SERVER_NET_UTIL_H

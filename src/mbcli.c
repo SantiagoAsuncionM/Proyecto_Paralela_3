@@ -6,6 +6,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <signal.h>
+#include <time.h>
 #define DEFAULT_HOST "127.0.0.1"
 #define DEFAULT_PORT 8080
 
@@ -40,6 +42,9 @@ static void print_lines(const char *text){
          }
          printf("\n");
        } 
+       else if (strstr(text, "\"status\":\"ok\"") != NULL) {
+        printf("OK\n");
+       }
        else {
         printf("%s\n", text);
        }
@@ -93,7 +98,7 @@ static int find_int(const char *json, const char *key, int *out) {
 int main(int argc, char *argv[]){
 
   
-    char response[4096];
+    char response[16384];
     unsigned short port = DEFAULT_PORT;
     int first = 1;      // where the command starts in argv
 
@@ -224,6 +229,168 @@ int main(int argc, char *argv[]){
         return EXIT_SUCCESS;
     }
 
+     // mbcli [-b port] consume <topic> -g <group> [--from-beginning]
+    if (words >= 4 && strcmp(argv[first], "consume") == 0 && strcmp(argv[first + 2], "-g") == 0){
+
+        const char *topic = argv[first + 1];
+        const char *group = argv[first + 3];
+        int from_beginning = 0;
+
+        if (words >= 5 && strcmp(argv[first + 4], "--from-beginning") == 0) {
+            from_beginning = 1;
+        }
+
+        char json[512];
+        long long next[64];     
+        int leader[64];         
+
+        for (int p = 0; p < 64; p++) {
+            next[p] = -2;
+            leader[p] = 0;
+        }
+
+        // join the group
+        int member = -1;
+        snprintf(json, sizeof json, "{\"op\":\"group_join\",\"group\":\"%s\",\"topic\":\"%s\"}\n", group, topic);
+        if (request(DEFAULT_HOST, DEFAULT_PORT, json, response, sizeof response) < 0
+            || find_int(response, "member", &member) != 0) {
+            print_lines(response);
+            return EXIT_FAILURE;
+        }
+        printf("joined group %s as member %d\n", group, member);
+
+        while (1) {
+            int generation = 0;
+            snprintf(json, sizeof json, "{\"op\":\"group_sync\",\"group\":\"%s\",\"member\":%d}\n", group, member);
+            if (request(DEFAULT_HOST, DEFAULT_PORT, json, response, sizeof response) < 0) {
+                fprintf(stderr, "ERROR: could not talk to the coordinator\n");
+                return EXIT_FAILURE;
+            }
+            find_int(response, "generation", &generation);
+
+            int mine[64] = {0};
+            const char *s = response;
+            while ((s = strstr(s, "{\"partition\":")) != NULL) {
+                int p = 0;
+                int committed = -1;
+                find_int(s, "partition", &p);
+                find_int(s, "committed", &committed);
+                mine[p] = 1;
+                if (next[p] == -2) {            
+                    if (committed >= 0) {
+                        next[p] = committed;
+                    } else if (from_beginning) {
+                        next[p] = 0;
+                    } else {
+                        next[p] = -1;           
+                    }
+                }
+                s++;
+            }
+
+            for (int p = 0; p < 64; p++) {
+                if (!mine[p]) {
+                    next[p] = -2;              
+                    continue;
+                }
+                snprintf(json, sizeof json, "{\"op\":\"consume\",\"topic\":\"%s\",\"partition\":%d,\"offset\":%lld}\n",
+                         topic, p, next[p]);
+                if (request(DEFAULT_HOST, (unsigned short)(DEFAULT_PORT + leader[p]), json, response, sizeof response) < 0) {
+                    continue;                
+                }
+                if (strstr(response, "not leader") != NULL) {
+                    find_int(response, "leader", &leader[p]);
+                    continue;
+                }
+
+                const char *m = response;
+                while ((m = strstr(m, "{\"offset\":")) != NULL) {
+                    int offset = 0;
+                    char value[2048] = "";
+                    find_int(m, "offset", &offset);
+                    json_get_string(m, "value", value, sizeof value);
+                    printf("partition %d offset %d: %s\n", p, offset, value);
+                    m++;
+                }
+                fflush(stdout);
+
+                int new_next = 0;
+                if (find_int(response, "next", &new_next) == 0 && new_next != next[p]) {
+                    next[p] = new_next;
+                    snprintf(json, sizeof json, "{\"op\":\"group_commit\",\"group\":\"%s\",\"member\":%d,"
+                             "\"generation\":%d,\"partition\":%d,\"offset\":%d}\n", group, member, generation, p, new_next);
+                    request(DEFAULT_HOST, DEFAULT_PORT, json, response, sizeof response);
+                }
+            }
+            sleep(1);
+        }
+    }
+
+    // mbcli group describe <group>
+    if (words >= 3 && strcmp(argv[first], "group") == 0 && strcmp(argv[first + 1], "describe") == 0) {
+        char json[512];
+        char groupinfo[16384];
+        char topic[64];
+
+        //ask the coordinator who has each partition
+        snprintf(json, sizeof json, "{\"op\":\"group_describe\",\"group\":\"%s\"}\n", argv[first + 2]);
+        if (request(DEFAULT_HOST, DEFAULT_PORT, json, groupinfo, sizeof groupinfo) < 0) {
+            fprintf(stderr, "ERROR: could not talk to the coordinator\n");
+            return EXIT_FAILURE;
+        }
+
+        if (json_get_string(groupinfo, "topic", topic, sizeof topic) != 0) {
+            print_lines(groupinfo);
+            return EXIT_FAILURE;
+        }
+
+        //// ask broker 0 the leader of each partition
+        int leader[64] = {0};
+        snprintf(json, sizeof json, "{\"op\":\"topic_describe\",\"topic\":\"%s\"}\n", topic);
+        if (request(DEFAULT_HOST, DEFAULT_PORT, json, response, sizeof response) == 0) {
+            const char *s = response;
+            while ((s = strstr(s, "{\"partition\":")) != NULL) {
+                int p = 0;
+                find_int(s, "partition", &p);
+                find_int(s, "leader", &leader[p]);
+                s++;
+            }
+        }
+
+        printf("Group %s (topic %s):\n", argv[first + 2], topic);
+        printf("%-10s %-8s %-10s %-6s %s\n", "PARTITION", "MEMBER", "COMMITTED", "HW", "LAG");
+
+         //ask each leader its hw and compute the lag
+        const char *g = groupinfo;
+        while ((g = strstr(g, "{\"partition\":")) != NULL) {
+            int p = 0;
+            int member = -1;
+            int committed = -1;
+            find_int(g, "partition", &p);
+            find_int(g, "member", &member);
+            find_int(g, "committed", &committed);
+
+            int hw = -1;
+            snprintf(json, sizeof json, "{\"op\":\"topic_describe\",\"topic\":\"%s\"}\n", topic);
+            if (request(DEFAULT_HOST, (unsigned short)(DEFAULT_PORT + leader[p]), json, response, sizeof response) == 0) {
+                char pattern[32];
+                snprintf(pattern, sizeof pattern, "{\"partition\":%d,", p);
+                const char *row = strstr(response, pattern);
+                if (row != NULL) {
+                    find_int(row, "hw", &hw);
+                }
+            }
+
+            int done = 0;
+            if (committed > 0) {
+                done = committed;
+            }
+            printf("%-10d %-8d %-10d %-6d %d\n", p, member, committed, hw, hw - done);
+            g++;
+        }
+        return EXIT_SUCCESS;
+    }
+
     // mbcli [-b port] shutdown
     if (words >= 1 && strcmp(argv[first], "shutdown") == 0) {
         if (request(DEFAULT_HOST, port, "{\"op\":\"shutdown\"}\n", response, sizeof response) < 0) {
@@ -253,10 +420,12 @@ int main(int argc, char *argv[]){
     fprintf(stderr, " ./mbcli [-b port] topic list\n");
     fprintf(stderr, " ./mbcli [-b port] topic create <name> -p P -r R\n");
     fprintf(stderr, " ./mbcli [-b port] topic describe <name>\n");
-    fprintf(stderr, " ./mbcli [-b port] produce <topic> [-k key] [--acks A\n");
+    fprintf(stderr, " ./mbcli [-b port] produce <topic> [-k key] [--acks A]\n");
+    fprintf(stderr, " ./mbcli [-b port] consume <topic> -g <group> [--from-beginning]\n");
+    fprintf(stderr, " ./mbcli group describe <group>\n");
     fprintf(stderr, " ./mbcli [-b port] shutdown\n");
-    fprintf(stderr, " ./mbcli [-b port] pause\n");
-    fprintf(stderr, " ./mbcli [-b port] resume\n");
+    fprintf(stderr, " ./mbcli pause <id>\n");
+    fprintf(stderr, " ./mbcli resume <id>\n");
 
-    return 0;    
+    return EXIT_FAILURE;    
 }
