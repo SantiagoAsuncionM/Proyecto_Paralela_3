@@ -17,6 +17,7 @@ struct topic_meta {
     int partitions;
     int replication;
     struct partition_meta parts[MAX_PARTITIONS];
+    uint64_t retention_bytes;
 };
 
 void init_metadata(void);
