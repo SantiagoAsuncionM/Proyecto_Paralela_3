@@ -1,5 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "net_util.h"
+#include <errno.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -119,14 +121,21 @@ int main(int argc, char *argv[]){
         return EXIT_SUCCESS;
     }
 
-    // mbcli [-b port] topic create <name> -p P -r R
+    // mbcli [-b port] topic create <name> -p P -r R [--retention-bytes B]
     if (words >= 7 && strcmp(argv[first], "topic") == 0 && strcmp(argv[first + 1], "create") == 0
         && strcmp(argv[first + 3], "-p") == 0 && strcmp(argv[first + 5], "-r") == 0) {
-        char json[256];
+        char json[320];
 
-        snprintf(json, sizeof json,
-                 "{\"op\":\"topic_create\",\"topic\":\"%s\",\"partitions\":%d,\"replication\":%d}\n",
-                 argv[first + 2], atoi(argv[first + 4]), atoi(argv[first + 6]));
+        if (words >= 9 && strcmp(argv[first + 7], "--retention-bytes") == 0) {
+            unsigned long long ret = strtoull(argv[first + 8], NULL, 10);
+            snprintf(json, sizeof json,
+                     "{\"op\":\"topic_create\",\"topic\":\"%s\",\"partitions\":%d,\"replication\":%d,\"retention_bytes\":%llu}\n",
+                     argv[first + 2], atoi(argv[first + 4]), atoi(argv[first + 6]), ret);
+        } else {
+            snprintf(json, sizeof json,
+                     "{\"op\":\"topic_create\",\"topic\":\"%s\",\"partitions\":%d,\"replication\":%d}\n",
+                     argv[first + 2], atoi(argv[first + 4]), atoi(argv[first + 6]));
+        }
 
         if (request(DEFAULT_HOST, port, json, response, sizeof response) < 0) {
             fprintf(stderr, "ERROR: could not talk to the broker\n");

@@ -1,4 +1,6 @@
 #pragma once
+#include <dirent.h> 
+#include <inttypes.h>
 
 #define MAX_TOPICS 32
 #define MAX_PARTITIONS 16
@@ -17,6 +19,7 @@ struct topic_meta {
     int partitions;
     int replication;
     struct partition_meta parts[MAX_PARTITIONS];
+    uint64_t retention_bytes;
 };
 
 void init_metadata(void);

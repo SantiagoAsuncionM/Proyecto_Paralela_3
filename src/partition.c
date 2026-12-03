@@ -24,8 +24,15 @@ struct record_header {
 
 #define HEADER_SIZE ((ssize_t) sizeof(struct record_header))
 
+#ifdef SIN_PROTECCION
+#define APPEND_LOCK(p) ((void) 0)
+#define APPEND_UNLOCK(p) ((void) 0)
+#else
 #define APPEND_LOCK(p) pthread_mutex_lock(&(p)->lock)
 #define APPEND_UNLOCK(p) pthread_mutex_unlock(&(p)->lock)
+#endif
+#define SEGMENT_NAME_LEN 24
+#define SEGMENTS_PER_RETENTION 4
 
 static int64_t now_ms(void) {
     struct timespec now;
@@ -33,19 +40,247 @@ static int64_t now_ms(void) {
     return (int64_t) now.tv_sec * 1000 + now.tv_nsec / 1000000;
 }
 
-static int index_reserve(struct partition *p) {
-    if (p->next_offset < p->index_capacity) {
+static uint64_t segment_end(const struct segment *s) {
+    return s->base_offset + s->count;
+}
+
+static struct segment *active_segment(struct partition *p) {
+    return &p->segments[p->segment_count - 1];
+}
+
+static int segment_path(const struct partition *p, uint64_t base, char *out, size_t size) {
+    int written = snprintf(out, size, "%s/%020" PRIu64 ".log", p->dir, base);
+    return ((written < 0) || ((size_t) written >= size)) ? -1 : 0;
+}
+
+static int segment_index_reserve(struct segment *s) {
+    if (s->count < s->index_capacity) {
         return PART_OK;
     }
-    size_t capacity = (p->index_capacity == 0) ? INDEX_INITIAL_CAPACITY
-                                               : p->index_capacity * 2;
-    uint64_t *bigger = realloc(p->index, capacity * sizeof(uint64_t));
+    size_t capacity = (s->index_capacity == 0) ? INDEX_INITIAL_CAPACITY
+                                               : s->index_capacity * 2;
+    uint64_t *bigger = realloc(s->index, capacity * sizeof(uint64_t));
     if (bigger == NULL) {
         return PART_ERR_NO_MEMORY;
     }
-    p->index = bigger;
-    p->index_capacity = capacity;
+    s->index = bigger;
+    s->index_capacity = capacity;
     return PART_OK;
+}
+
+static int segment_push(struct partition *p, uint64_t base, int extra_flags) {
+    if (p->segment_count == p->segment_capacity) {
+        int capacity = (p->segment_capacity == 0) ? 8 : p->segment_capacity * 2;
+        struct segment *bigger = realloc(p->segments, (size_t) capacity * sizeof(*bigger));
+        if (bigger == NULL) {
+            return PART_ERR_NO_MEMORY;
+        }
+        p->segments = bigger;
+        p->segment_capacity = capacity;
+    }
+    char path[PARTITION_PATH_MAX + 32];
+    if (segment_path(p, base, path, sizeof(path)) != 0) {
+        return PART_ERR_INVALID;
+    }
+    int fd = open(path, O_RDWR | O_CLOEXEC | extra_flags, 0644);
+    if (fd < 0) {
+        return PART_ERR_IO;
+    }
+    struct segment *s = &p->segments[p->segment_count];
+    memset(s, 0, sizeof(*s));
+    s->base_offset = base;
+    s->fd = fd;
+    p->segment_count++;
+    return PART_OK;
+}
+
+//Closes a segment and frees its index; optionally deletes its file
+static void segment_release(struct partition *p, struct segment *s, int remove_file) {
+    if (remove_file) {
+        char path[PARTITION_PATH_MAX + 32];
+        if (segment_path(p, s->base_offset, path, sizeof(path)) == 0) {
+            unlink(path);
+        }
+    }
+    if (s->fd >= 0) {
+        close(s->fd);
+    }
+    free(s->index);
+    s->index = NULL;
+    s->index_capacity = 0;
+    s->fd = -1;
+}
+
+static void release_all_segments(struct partition *p, int remove_files) {
+    for (int i = 0; i < p->segment_count; i++) {
+        segment_release(p, &p->segments[i], remove_files);
+    }
+    free(p->segments);
+    p->segments = NULL;
+    p->segment_count = 0;
+    p->segment_capacity = 0;
+}
+
+//Segment holding the offset, or NULL. Caller must hold the lock.
+static struct segment *find_segment_locked(struct partition *p, uint64_t offset) {
+    for (int i = p->segment_count - 1; i >= 0; i--) {
+        if (offset >= p->segments[i].base_offset) {
+            return (offset < segment_end(&p->segments[i])) ? &p->segments[i] : NULL;
+        }
+    }
+    return NULL;
+}
+
+static void enforce_retention_locked(struct partition *p) {
+    if ((p->retention_bytes == 0) || (p->segment_count < 2)) {
+        return;
+    }
+    uint64_t total = 0;
+    for (int i = 0; i < p->segment_count; i++) {
+        total += p->segments[i].size;
+    }
+    uint64_t safe = p->high_watermark;
+    for (int i = 0; i < p->replica_count; i++) {
+        if (p->in_sync[i] && (p->replica_leo[i] < safe)) {
+            safe = p->replica_leo[i];
+        }
+    }
+
+    int drop = 0;
+    while ((drop < p->segment_count - 1) && (total > p->retention_bytes)
+           && (segment_end(&p->segments[drop]) <= safe)) {
+        total -= p->segments[drop].size;
+        drop++;
+    }
+    if (drop == 0) {
+        return;
+    }
+    for (int i = 0; i < drop; i++) {
+        segment_release(p, &p->segments[i], 1);
+    }
+    memmove(p->segments, p->segments + drop,
+            (size_t) (p->segment_count - drop) * sizeof(struct segment));
+    p->segment_count -= drop;
+}
+
+static int cmp_u64(const void *a, const void *b) {
+    uint64_t x = *(const uint64_t *) a;
+    uint64_t y = *(const uint64_t *) b;
+    return (x > y) - (x < y);
+}
+
+static int parse_segment_name(const char *name, uint64_t *base) {
+    if ((strlen(name) != SEGMENT_NAME_LEN)
+        || (strcmp(name + SEGMENT_NAME_LEN - 4, ".log") != 0)) {
+        return 0;
+    }
+    uint64_t value = 0;
+    for (int i = 0; i < SEGMENT_NAME_LEN - 4; i++) {
+        if ((name[i] < '0') || (name[i] > '9')) {
+            return 0;
+        }
+        value = value * 10 + (uint64_t) (name[i] - '0');
+    }
+    *base = value;
+    return 1;
+}
+
+static int segment_recover(struct segment *s, int *clean) {
+    off_t file_end = lseek(s->fd, 0, SEEK_END);
+    if (file_end < 0) {
+        return PART_ERR_IO;
+    }
+
+    uint64_t pos = 0;
+    struct record_header header;
+    while (pread(s->fd, &header, sizeof(header), (off_t) pos) == HEADER_SIZE) {
+        if ((header.key_len > PARTITION_KEY_MAX) || (header.value_len > PARTITION_VALUE_MAX)
+            || (header.offset != segment_end(s))) {
+            break;
+        }
+        uint64_t end = pos + sizeof(header) + header.key_len + header.value_len;
+        if (end > (uint64_t) file_end) {
+            break;
+        }
+        if (segment_index_reserve(s) != PART_OK) {
+            return PART_ERR_NO_MEMORY;
+        }
+        s->index[s->count] = pos;
+        s->count++;
+        pos = end;
+    }
+
+    *clean = (pos == (uint64_t) file_end);
+    if (!*clean && (ftruncate(s->fd, (off_t) pos) != 0)) {
+        return PART_ERR_IO;
+    }
+    s->size = pos;
+    return PART_OK;
+}
+
+static int recover(struct partition *p) {
+    DIR *dir = opendir(p->dir);
+    if (dir == NULL) {
+        return PART_ERR_IO;
+    }
+
+    uint64_t *bases = NULL;
+    size_t count = 0;
+    size_t capacity = 0;
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL) {
+        uint64_t base;
+        if (!parse_segment_name(entry->d_name, &base)) {
+            continue;
+        }
+        if (count == capacity) {
+            size_t bigger_capacity = (capacity == 0) ? 16 : capacity * 2;
+            uint64_t *bigger = realloc(bases, bigger_capacity * sizeof(uint64_t));
+            if (bigger == NULL) {
+                free(bases);
+                closedir(dir);
+                return PART_ERR_NO_MEMORY;
+            }
+            bases = bigger;
+            capacity = bigger_capacity;
+        }
+        bases[count++] = base;
+    }
+    closedir(dir);
+    if (count > 1) {
+        qsort(bases, count, sizeof(uint64_t), cmp_u64);
+    }
+
+    int status = PART_OK;
+    int broken = 0;
+    for (size_t i = 0; (i < count) && (status == PART_OK); i++) {
+        int gap = (p->segment_count > 0) && (bases[i] != segment_end(active_segment(p)));
+        if (broken || gap) {
+            broken = 1;
+            char path[PARTITION_PATH_MAX + 32];
+            if (segment_path(p, bases[i], path, sizeof(path)) == 0) {
+                unlink(path);
+            }
+            continue;
+        }
+        status = segment_push(p, bases[i], 0);
+        if (status == PART_OK) {
+            int clean = 0;
+            status = segment_recover(active_segment(p), &clean);
+            if (!clean) {
+                broken = 1;
+            }
+        }
+    }
+    free(bases);
+
+    if ((status == PART_OK) && (p->segment_count == 0)) {
+        status = segment_push(p, 0, O_CREAT | O_EXCL);
+    }
+    if (status == PART_OK) {
+        p->next_offset = segment_end(active_segment(p));
+    }
+    return status;
 }
 
 static void recompute_hwm_locked(struct partition *p) {
@@ -60,38 +295,7 @@ static void recompute_hwm_locked(struct partition *p) {
         p->high_watermark = min;
         pthread_cond_broadcast(&p->hwm_cond);
     }
-}
-
-static int recover(struct partition *p) {
-    off_t file_end = lseek(p->fd, 0, SEEK_END);
-    if (file_end < 0) {
-        return PART_ERR_IO;
-    }
-
-    uint64_t pos = 0;
-    struct record_header header;
-    while (pread(p->fd, &header, sizeof(header), (off_t) pos) == HEADER_SIZE) {
-        if ((header.key_len > PARTITION_KEY_MAX) || (header.value_len > PARTITION_VALUE_MAX)
-            || (header.offset != p->next_offset)) {
-            break;
-        }
-        uint64_t end = pos + sizeof(header) + header.key_len + header.value_len;
-        if (end > (uint64_t) file_end) {
-            break;
-        }
-        if (index_reserve(p) != PART_OK) {
-            return PART_ERR_NO_MEMORY;
-        }
-        p->index[p->next_offset] = pos;
-        p->next_offset++;
-        pos = end;
-    }
-
-    if ((pos < (uint64_t) file_end) && (ftruncate(p->fd, (off_t) pos) != 0)) {
-        return PART_ERR_IO;
-    }
-    p->file_size = pos;
-    return PART_OK;
+    enforce_retention_locked(p);
 }
 
 int partition_open(struct partition* p, const char* dir, const char* topic, int id) {
@@ -103,18 +307,15 @@ int partition_open(struct partition* p, const char* dir, const char* topic, int 
     memset(p, 0, sizeof(*p));
     strcpy(p->topic, topic);
     p->id = id;
-    p->fd = -1;
     p->leader = -1;
+    p->segment_bytes = PARTITION_SEGMENT_DEFAULT_BYTES;
 
-    int written = snprintf(p->path, sizeof(p->path), "%s/%s-%d.log", dir, topic, id);
-    if ((written < 0) || ((size_t) written >= sizeof(p->path))) {
+    int written = snprintf(p->dir, sizeof(p->dir), "%s/%s-%d", dir, topic, id);
+    if ((written < 0) || ((size_t) written >= sizeof(p->dir))) {
         return PART_ERR_INVALID;
     }
-    if ((mkdir(dir, 0755) != 0) && (errno != EEXIST)) {
-        return PART_ERR_IO;
-    }
-    p->fd = open(p->path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
-    if (p->fd < 0) {
+    if (((mkdir(dir, 0755) != 0) && (errno != EEXIST))
+        || ((mkdir(p->dir, 0755) != 0) && (errno != EEXIST))) {
         return PART_ERR_IO;
     }
     pthread_mutex_init(&p->lock, NULL);
@@ -124,10 +325,7 @@ int partition_open(struct partition* p, const char* dir, const char* topic, int 
     if (status == PART_OK) {
         p->high_watermark = p->next_offset;
     } else {
-        close(p->fd);
-        p->fd = -1;
-        free(p->index);
-        p->index = NULL;
+        release_all_segments(p, 0);
         pthread_cond_destroy(&p->hwm_cond);
         pthread_mutex_destroy(&p->lock);
     }
@@ -135,18 +333,14 @@ int partition_open(struct partition* p, const char* dir, const char* topic, int 
 }
 
 void partition_close(struct partition *p) {
-    if ((p == NULL) || (p->fd < 0)) {
+    if ((p == NULL) || (p->segments == NULL)) {
         return;
     }
     pthread_mutex_lock(&p->lock);
     p->closing = 1;
     pthread_cond_broadcast(&p->hwm_cond);
-    fsync(p->fd);
-    close(p->fd);
-    p->fd = -1;
-    free(p->index);
-    p->index = NULL;
-    p->index_capacity = 0;
+    fsync(active_segment(p)->fd);      //older segments were synced when they were closed
+    release_all_segments(p, 0);
     pthread_mutex_unlock(&p->lock);
     pthread_cond_destroy(&p->hwm_cond);
     pthread_mutex_destroy(&p->lock);
@@ -177,28 +371,43 @@ static int append_record(struct partition *p, const char *key, uint32_t key_len,
         memcpy(record + sizeof(header) + key_len, value, value_len);
     }
 
-    int status;
+    int status = PART_OK;
     APPEND_LOCK(p);
-    status = p->closing ? PART_ERR_CLOSED : index_reserve(p);
-    if ((status == PART_OK) && (expected != NULL) && (*expected != p->next_offset)) {
+    if (p->closing || (p->segment_count == 0)) {
+        status = PART_ERR_CLOSED;
+    } else if ((expected != NULL) && (*expected != p->next_offset)) {
         status = PART_ERR_OFFSET_GAP;
     }
     if (status == PART_OK) {
-        uint64_t assigned = p->next_offset;
-        memcpy(record, &assigned, sizeof(assigned)); //offset is the first field
+        struct segment *active = active_segment(p);
+        if ((active->count > 0) && (active->size + total > p->segment_bytes)) {
+            fsync(active->fd);                                   //seal the old segment
+            status = segment_push(p, p->next_offset, O_CREAT | O_EXCL);
+            active = active_segment(p);                          //the array may have moved
+        }
+        if (status == PART_OK) {
+            status = segment_index_reserve(active);
+        }
+        if (status == PART_OK) {
+            uint64_t assigned = p->next_offset;
+            memcpy(record, &assigned, sizeof(assigned)); //offset is the first field
 
-        if (pwrite(p->fd, record, total, (off_t) p->file_size) != (ssize_t) total) {
-            int ignored = ftruncate(p->fd, (off_t) p->file_size); //drop a partial write
-            (void) ignored;
-            status = PART_ERR_IO;
-        } else {
-            p->index[assigned] = p->file_size;
-            p->file_size += total;
-            p->next_offset = assigned + 1;
-            if (expected == NULL) {
-                recompute_hwm_locked(p);
+            if (pwrite(active->fd, record, total, (off_t) active->size) != (ssize_t) total) {
+                int ignored = ftruncate(active->fd, (off_t) active->size); //drop a partial write
+                (void) ignored;
+                status = PART_ERR_IO;
+            } else {
+                active->index[active->count] = active->size;
+                active->count++;
+                active->size += total;
+                p->next_offset = assigned + 1;
+                *offset = assigned;
+                if (expected == NULL) {
+                    recompute_hwm_locked(p);     //also applies retention
+                } else {
+                    enforce_retention_locked(p); //a follower's high watermark comes from the leader
+                }
             }
-            *offset = assigned;
         }
     }
     APPEND_UNLOCK(p);
@@ -227,6 +436,7 @@ int partition_follower_set_hw(struct partition *p, uint64_t leader_hw) {
     uint64_t hw = (leader_hw < p->next_offset) ? leader_hw : p->next_offset;
     if (hw > p->high_watermark) {
         p->high_watermark = hw;
+        enforce_retention_locked(p);
         pthread_cond_broadcast(&p->hwm_cond);
     }
 
@@ -248,18 +458,31 @@ static int read_messages(struct partition *p, uint64_t from_offset, int max_msgs
     size_t used = 0;
 
     pthread_mutex_lock(&p->lock);
-    uint64_t limit = up_to_hwm ? p->high_watermark : p->next_offset;
+     uint64_t limit = up_to_hwm ? p->high_watermark : p->next_offset;
     if (hwm_out != NULL) {
         *hwm_out = p->high_watermark;
     }
-    if (from_offset > limit) {
+    if (p->segment_count == 0) {
+        status = PART_ERR_CLOSED;
+    } else if (from_offset < p->segments[0].base_offset) {
+        status = PART_ERR_OFFSET_DELETED;
+    } else if (from_offset > limit) {
         status = PART_ERR_OUT_OF_RANGE;
     }
+
+    struct segment *seg = NULL;
     for (uint64_t off = from_offset;
          (status == PART_OK) && (off < limit) && (n < max_msgs); off++) {
-        uint64_t pos = p->index[off];
+        if ((seg == NULL) || (off >= segment_end(seg))) {
+            seg = find_segment_locked(p, off);
+            if (seg == NULL) {
+                status = PART_ERR_IO;
+                break;
+            }
+        }
+        uint64_t pos = seg->index[off - seg->base_offset];
         struct record_header header;
-        if (pread(p->fd, &header, sizeof(header), (off_t) pos) != HEADER_SIZE) {
+        if (pread(seg->fd, &header, sizeof(header), (off_t) pos) != HEADER_SIZE) {
             status = PART_ERR_IO;
             break;
         }
@@ -271,7 +494,7 @@ static int read_messages(struct partition *p, uint64_t from_offset, int max_msgs
             break;
         }
         if ((need > 0)
-            && (pread(p->fd, buf + used, need, (off_t) (pos + sizeof(header)))
+            && (pread(seg->fd, buf + used, need, (off_t) (pos + sizeof(header)))
                 != (ssize_t) need)) {
             status = PART_ERR_IO;
             break;
@@ -290,6 +513,58 @@ static int read_messages(struct partition *p, uint64_t from_offset, int max_msgs
     if (status == PART_OK) {
         *count = n;
     }
+    return status;
+}
+
+int partition_set_retention(struct partition *p, uint64_t retention_bytes) {
+    if (p == NULL) {
+        return PART_ERR_INVALID;
+    }
+    pthread_mutex_lock(&p->lock);
+    p->retention_bytes = retention_bytes;
+    uint64_t segment = PARTITION_SEGMENT_DEFAULT_BYTES;
+    if (retention_bytes > 0) {
+        segment = retention_bytes / SEGMENTS_PER_RETENTION;
+        if (segment < 1) {
+            segment = 1;
+        }
+        if (segment > PARTITION_SEGMENT_DEFAULT_BYTES) {
+            segment = PARTITION_SEGMENT_DEFAULT_BYTES;
+        }
+    }
+    p->segment_bytes = segment;
+    enforce_retention_locked(p);
+    pthread_mutex_unlock(&p->lock);
+    return PART_OK;
+}
+
+uint64_t partition_log_start(struct partition *p) {
+    pthread_mutex_lock(&p->lock);
+    uint64_t start = (p->segment_count > 0) ? p->segments[0].base_offset : p->next_offset;
+    pthread_mutex_unlock(&p->lock);
+    return start;
+}
+
+int partition_follower_reset(struct partition *p, uint64_t start_offset) {
+    if (p == NULL) {
+        return PART_ERR_INVALID;
+    }
+    pthread_mutex_lock(&p->lock);
+    int status = PART_OK;
+    if (p->closing || (p->segment_count == 0)) {
+        status = PART_ERR_CLOSED;
+    } else if (start_offset <= p->next_offset) {
+        status = PART_ERR_INVALID;
+    } else {
+        release_all_segments(p, 1);
+        p->next_offset = start_offset;
+        status = segment_push(p, start_offset, O_CREAT | O_EXCL);
+        if (status == PART_OK) {
+            p->high_watermark = start_offset;
+            pthread_cond_broadcast(&p->hwm_cond);
+        }
+    }
+    pthread_mutex_unlock(&p->lock);
     return status;
 }
 
@@ -462,6 +737,7 @@ int partition_check_replicas(struct partition* p, int timeout_ms) {
 
 void partition_get_info(struct partition *p, struct partition_info *info) {
     pthread_mutex_lock(&p->lock);
+    info->log_start = (p->segment_count > 0) ? p->segments[0].base_offset : p->next_offset;
     info->leader = p->leader;
     info->replica_count = p->replica_count;
     for (int i = 0; i < p->replica_count; i++) {

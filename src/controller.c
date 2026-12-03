@@ -57,11 +57,11 @@ static void send_reply(int dest, int req_id, const char *text) {
 }
 
 //Validate and create topic, defines partitions and replications, calls META_UPDATE
-static void create_topic(int source, int req_id, const char *name, int partitions, int replication) {
+static void create_topic(int source, int req_id, const char *name, int partitions, int replication,
+        uint64_t retention) {
     struct topic_meta topic;
     struct topic_meta existing;
     char line[META_LINE_MAX];
-
     if (g_creation.active) {
         send_reply(source, req_id, "ERROR: creacion en curso");
         return;
@@ -86,6 +86,7 @@ static void create_topic(int source, int req_id, const char *name, int partition
     strcpy(topic.name, name);
     topic.partitions = partitions;
     topic.replication = replication;
+    topic.retention_bytes = retention;
     assign_partitions(&topic, g_brokers_count, g_topics_count % g_brokers_count);
 
     if (add_topic(&topic) != 0) {
@@ -202,16 +203,24 @@ void handle_request(int source, int req_id, const char *line, int len) {
     char *second = strtok_r(NULL, " \n", &save);
 
     switch (get_request_type(first,second)) {
-        case REQUEST_CREATE:
+        case REQUEST_CREATE: {
             name = strtok_r(NULL, " \n", &save);
             partitions = strtok_r(NULL, " \n", &save);
             replication = strtok_r(NULL, " \n", &save);
+            char *ret_tok = strtok_r(NULL, " \n", &save);
+
             if ((name == NULL) || (partitions == NULL) || (replication == NULL)) {
                 send_reply(source, req_id, "ERROR: formato invalido");
             } else {
-                create_topic(source, req_id, name, atoi(partitions), atoi(replication));
+                uint64_t retention_bytes = 0;
+                if (ret_tok != NULL) {
+                    retention_bytes = (uint64_t) strtoull(ret_tok, NULL, 10);
+                }
+                create_topic(source, req_id, name, atoi(partitions), atoi(replication),
+                             retention_bytes);
             }
             break;
+        }
         case REQUEST_LIST:
             reply_topics_list(reply, sizeof(reply));
             send_reply(source, req_id, reply);
