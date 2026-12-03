@@ -29,7 +29,7 @@ bin/mbcli: src/mbcli.c src/net_util.c
 
 bin/mbbench: src/mbbench.c src/net_util.c
 	mkdir -p bin
-	$(CC) $(CFLAGS) -o $@ $^	
+	$(CC) $(CFLAGS) -o $@ $^
 
 integration: bin/brokerd
 	MB_BROKERD=./bin/brokerd python3 tests/integration_test.py
@@ -40,7 +40,11 @@ test: bin/test_outbox bin/test_metadata bin/test_ping bin/test_controller integr
 	mpirun -np 3 ./bin/test_ping
 	mpirun -np 4 ./bin/test_controller
 
+sin_proteccion:
+	$(MAKE) clean
+	$(MAKE) all CFLAGS="$(CFLAGS) -DSIN_PROTECCION"
+
 clean:
 	rm -rf bin
 
-.PHONY: all test clean
+.PHONY: all test clean sin_proteccion
