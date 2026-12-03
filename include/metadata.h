@@ -1,4 +1,6 @@
 #pragma once
+#include <dirent.h> 
+#include <inttypes.h>
 
 #define MAX_TOPICS 32
 #define MAX_PARTITIONS 16
