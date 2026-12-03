@@ -15,11 +15,11 @@ bin/test_metadata: tests/test_metadata.c src/metadata.c
 	mkdir -p bin
 	$(CC) $(CFLAGS) -o $@ $^
 
-bin/test_ping: tests/test_ping.c src/mpi_cycle.c src/outbox.c src/controller.c src/metadata.c src/partition.c src/partition_table.c
+bin/test_ping: tests/test_ping.c src/mpi_cycle.c src/outbox.c src/controller.c src/metadata.c src/partition.c src/partition_table.c src/lifecycle.c src/replication.c
 	mkdir -p bin
 	$(CC) $(CFLAGS) -o $@ $^
 
-bin/test_controller: tests/test_controller.c src/mpi_cycle.c src/outbox.c src/controller.c src/metadata.c src/partition.c src/partition_table.c
+bin/test_controller: tests/test_controller.c src/mpi_cycle.c src/outbox.c src/controller.c src/metadata.c src/partition.c src/partition_table.c src/lifecycle.c src/replication.c
 	mkdir -p bin
 	$(CC) $(CFLAGS) -o $@ $^
 
@@ -29,7 +29,7 @@ bin/mbcli: src/mbcli.c src/net_util.c
 
 bin/mbbench: src/mbbench.c src/net_util.c
 	mkdir -p bin
-	$(CC) $(CFLAGS) -o $@ $^	
+	$(CC) $(CFLAGS) -o $@ $^
 
 test: bin/test_outbox bin/test_metadata bin/test_ping bin/test_controller
 	./bin/test_outbox
@@ -37,7 +37,11 @@ test: bin/test_outbox bin/test_metadata bin/test_ping bin/test_controller
 	mpirun -np 3 ./bin/test_ping
 	mpirun -np 4 ./bin/test_controller
 
+sin_proteccion:
+	$(MAKE) clean
+	$(MAKE) all CFLAGS="$(CFLAGS) -DSIN_PROTECCION"
+
 clean:
 	rm -rf bin
 
-.PHONY: all test clean
+.PHONY: all test clean sin_proteccion

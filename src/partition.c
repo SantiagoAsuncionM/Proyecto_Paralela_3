@@ -24,8 +24,13 @@ struct record_header {
 
 #define HEADER_SIZE ((ssize_t) sizeof(struct record_header))
 
+#ifdef SIN_PROTECCION
+#define APPEND_LOCK(p) ((void)0)    
+#define APPEND_UNLOCK(p) ((void)0)
+#else
 #define APPEND_LOCK(p) pthread_mutex_lock(&(p)->lock)
 #define APPEND_UNLOCK(p) pthread_mutex_unlock(&(p)->lock)
+#endif
 
 static int64_t now_ms(void) {
     struct timespec now;
